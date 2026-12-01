@@ -37,6 +37,7 @@ type Detector interface {
 type Config struct {
 	Type  string // registered type, e.g. "hailo"
 	Model string // model file
+	Pose  string // pose model file (optional): keypoints for people, see Det.Keypoints
 	Batch int    // frames per call; 0 lets the detector choose
 }
 

@@ -1,7 +1,7 @@
 github.com/eclipse/paho.mqtt.golang v1.5.1 h1:/VSOv3oDLlpqR2Epjn1Q7b2bSTplJIeV2ISgCl2W7nE=
 github.com/eclipse/paho.mqtt.golang v1.5.1/go.mod h1:1/yJCneuyOoCOzKSsOTUc0AJfpsItBGWvYpBLimhArU=
-github.com/eduardpaul/go-hailort v0.1.0 h1:LtVzAF2PtLTSCFYbESu1EeTZ0Szxqf40gmaB+1XNL+4=
-github.com/eduardpaul/go-hailort v0.1.0/go.mod h1:P/BKBCQgEMjkCD1jsjUAhbSbP3+W10iCg7pQCoXQTIk=
+github.com/eduardpaul/go-hailort v0.2.0 h1:pHYkXLecaLP+qKS4Lbeg+ZnaMBPILV7Au7vW195O5NA=
+github.com/eduardpaul/go-hailort v0.2.0/go.mod h1:P/BKBCQgEMjkCD1jsjUAhbSbP3+W10iCg7pQCoXQTIk=
 github.com/gorilla/websocket v1.5.3 h1:saDtZ6Pbx/0u+bgYQ3q96pZgCzfhKXGPqt7kZ72aNNg=
 github.com/gorilla/websocket v1.5.3/go.mod h1:YR8l580nyteQvAITg2hZ9XVh4b55+EU/adAjf1fMHhE=
 golang.org/x/image v0.48.0 h1:1AvuPcuoOTJpA7s4VZ5umrb90T3So0rkB/bSGmxkxik=

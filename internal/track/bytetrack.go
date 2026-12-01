@@ -27,6 +27,7 @@
 package track
 
 import (
+	"math"
 	"time"
 
 	"github.com/eduardpaul/goculus/internal/detect"
@@ -61,6 +62,23 @@ type Config struct {
 	// place, so an object passing in front can't take it over. 0 = off (as ByteTrack).
 	// (9.21)
 	Gate float64
+	// GateSlack widens the gate, per class, by a position uncertainty of GateSlack × the
+	// box height, on top of the Kalman filter's. A track that stood still is sure of its
+	// place to a few pixels, and a person who starts walking or running leaves that in one
+	// frame: at 5 fps a child breaking into a run moves ~0.4 of their height. A car can't
+	// (its first frame moves it centimetres) and a parked car must not reach for boxes
+	// passing in front, so vehicles get none. (person and animals 0.15)
+	GateSlack map[int]float64
+	// GateFloor is an absolute position std (in image heights) added to the gate, and the
+	// box-size tolerance of FarMatch. The Kalman noise is relative to the box's height,
+	// while a detector's jitter is a few pixels whatever the size: without a floor a
+	// toddler 15 px tall far across the lawn jitters out of their own gate. (0.005)
+	GateFloor float64
+	// FarMatch: tracks and high detections left unmatched by IoU get a second chance by
+	// foot distance, relative to the track's height, below FarMatch (within the gate).
+	// Fast movers (a running child at 5 fps moves more than its width per frame) don't
+	// overlap from frame to frame. 0 = off. (0.8)
+	FarMatch float64
 	// Occlusion: when something closer covers the bottom of an object (another
 	// detection overlaps it, reaches lower in the image and spans its bottom edge) and
 	// its box has shrunk, the bottom edge isn't the object's: the tracker keeps the
@@ -73,6 +91,18 @@ type Config struct {
 	// object's real size (a big box in the foreground covers the bottoms of many boxes
 	// behind it without hiding anything). (3 s)
 	MaxOccluded time.Duration
+}
+
+// Agile is the classes that start, stop and turn within a frame: people and animals.
+var Agile = []string{"person", "bird", "cat", "dog", "horse", "sheep", "cow"}
+
+// AgileSlack is a GateSlack map giving v to the Agile classes.
+func AgileSlack(v float64) map[int]float64 {
+	m := map[int]float64{}
+	for _, l := range Agile {
+		m[detect.ClassID(l)] = v
+	}
+	return m
 }
 
 // DefaultConfig is ByteTrack's defaults for fps frames per second, plus the position gate
@@ -92,6 +122,9 @@ func DefaultConfig(fps float64) Config {
 		FrameDur: time.Duration(float64(time.Second) / fps),
 		WPos:     1.0 / 20, WVel: 1.0 / 80,
 		Gate:      9.21,
+		GateSlack: AgileSlack(0.15),
+		GateFloor: 0.005,
+		FarMatch:  0.8,
 		Occlusion: true, MaxOccluded: 3 * time.Second,
 	}
 }
@@ -131,6 +164,9 @@ type Track struct {
 	// Occluded: the last matched detection was covered from below (see
 	// Config.Occlusion), so the box's bottom, and the foot point, are estimated.
 	Occluded bool
+	// Keypoints of the last matched detection (pose models; nil otherwise), camera
+	// coordinates.
+	Keypoints []detect.Keypoint
 }
 
 // Result of one Update. Tracks are the confirmed tracks after this frame, Tracked first.
@@ -180,6 +216,7 @@ func (t *Tracker) Update(dets []detect.Det, ts time.Time) Result {
 
 	u := update{ts: ts}
 	uPool, uHigh := t.matchHigh(&u, pool, high)
+	uPool, uHigh = t.matchFar(&u, pool, uPool, high, uHigh)
 	t.matchLow(&u, pool, uPool, low)
 	t.confirmOrStart(&u, unconfirmed, pick(high, uHigh))
 	t.expire(&u)
@@ -282,6 +319,79 @@ func (t *Tracker) matchHigh(u *update, pool []*strack, high []obs) (uPool, uHigh
 	return uPool, uHigh
 }
 
+// matchFar is step 1b: tracks and high detections IoU left unmatched, by foot distance
+// relative to the track's height (Config.FarMatch), within the gate. It returns what's left.
+func (t *Tracker) matchFar(u *update, pool []*strack, uPool []int, high []obs, uHigh []int) ([]int, []int) {
+	if t.cfg.FarMatch <= 0 || len(uPool) == 0 || len(uHigh) == 0 {
+		return uPool, uHigh
+	}
+	// Lost tracks only for agile classes (one missed detection of someone walking): a lost
+	// track's gate has grown while it was hidden, and a parked car behind a passing one
+	// would grab the passer's box.
+	var tracks []*strack
+	var idx []int
+	for _, k := range uPool {
+		if s := pool[k]; s.State == StateTracked || t.cfg.GateSlack[s.Class] > 0 {
+			tracks, idx = append(tracks, pool[k]), append(idx, k)
+		}
+	}
+	if len(tracks) == 0 {
+		return uPool, uHigh
+	}
+	dets := pick(high, uHigh)
+	m, _, uD := linearAssignment(t.footDist(tracks, dets), len(dets), t.cfg.FarMatch)
+	matched := map[int]bool{}
+	for _, p := range m {
+		t.apply(tracks[p[0]], dets[p[1]], u.ts)
+		u.tracked = append(u.tracked, tracks[p[0]])
+		matched[idx[p[0]]] = true
+	}
+	var restPool []int
+	for _, k := range uPool {
+		if !matched[k] {
+			restPool = append(restPool, k)
+		}
+	}
+	restHigh := make([]int, len(uD))
+	for i, k := range uD {
+		restHigh[i] = uHigh[k]
+	}
+	return restPool, restHigh
+}
+
+// farSize is how much a box's height may change between frames for matchFar.
+const farSize = 1.5
+
+// footDist is the cost matrix of matchFar: foot distance / track height, 1e9 when the
+// class differs or the gate refuses.
+func (t *Tracker) footDist(tracks []*strack, dets []obs) [][]float64 {
+	c := make([][]float64, len(tracks))
+	for i, s := range tracks {
+		c[i] = make([]float64, len(dets))
+		tb := kBox(s)
+		h := float64(tb.Y2 - tb.Y1)
+		for j, d := range dets {
+			// Something moving fast keeps its size from one frame to the next; a fragment
+			// (a box cut by an overlap) doesn't.
+			tol := 3 * t.cfg.GateFloor
+			if dh := float64(d.Y2 - d.Y1); (t.cfg.SameClass && s.Class != d.Class) || h <= 0 || dh < h/farSize-tol || dh > h*farSize+tol {
+				c[i][j] = 1e9
+				continue
+			}
+			if t.cfg.Gate > 0 {
+				if z, _ := t.measure(s, d); t.kf.poseGate(&s.ks, z, t.cfg.GateSlack[s.Class], t.cfg.GateFloor) > t.cfg.Gate {
+					c[i][j] = 1e9
+					continue
+				}
+			}
+			tx, ty := float64(tb.X1+tb.X2)/2, float64(tb.Y2)
+			dx, dy := float64(d.X1+d.X2)/2, float64(d.Y2)
+			c[i][j] = math.Hypot(tx-dx, ty-dy) / h
+		}
+	}
+	return c
+}
+
 // matchLow is step 2: tracks still unmatched (and tracked until now) ↔ low detections.
 // Tracks left over become lost.
 func (t *Tracker) matchLow(u *update, pool []*strack, uPool []int, low []obs) {
@@ -310,7 +420,23 @@ func (t *Tracker) matchLow(u *update, pool []*strack, uPool []int, low []obs) {
 // confirms them), then new tracks from what remains. On the very first frame new tracks
 // are confirmed at once, as in ByteTrack.
 func (t *Tracker) confirmOrStart(u *update, unconfirmed []*strack, left []obs) {
-	m, _, uLeft := linearAssignment(t.dist(unconfirmed, left, t.cfg.FuseScore), len(left), t.cfg.MatchNew)
+	m, uUnc, uLeft := linearAssignment(t.dist(unconfirmed, left, t.cfg.FuseScore), len(left), t.cfg.MatchNew)
+	if t.cfg.FarMatch > 0 && len(uUnc) > 0 && len(uLeft) > 0 { // fast movers: a second chance
+		rest := make([]*strack, len(uUnc))
+		for i, k := range uUnc {
+			rest[i] = unconfirmed[k]
+		}
+		restDets := pick(left, uLeft)
+		fm, _, fLeft := linearAssignment(t.footDist(rest, restDets), len(restDets), t.cfg.FarMatch)
+		for _, p := range fm {
+			m = append(m, [2]int{uUnc[p[0]], uLeft[p[1]]})
+		}
+		kept := make([]int, len(fLeft))
+		for i, k := range fLeft {
+			kept[i] = uLeft[k]
+		}
+		uLeft = kept
+	}
 	for _, p := range m {
 		s := unconfirmed[p[0]]
 		t.apply(s, left[p[1]], u.ts)
@@ -330,6 +456,7 @@ func (t *Tracker) confirmOrStart(u *update, unconfirmed []*strack, left []obs) {
 		s.First, s.Last, s.Hits = u.ts, u.ts, 1
 		s.State = StateTracked
 		s.Box = d.Det // a new track's box is the detection as it is: not occluded
+		s.Keypoints = d.Keypoints
 		if t.frames == 1 {
 			t.confirm(s)
 			t.refresh(s)
@@ -397,6 +524,7 @@ func (t *Tracker) apply(s *strack, d obs, ts time.Time) {
 	}
 	s.State = StateTracked
 	s.Occluded = occluded
+	s.Keypoints = d.Keypoints
 	s.Last = ts
 	s.Hits++
 	s.Box.Score = d.Score
@@ -460,7 +588,7 @@ func (t *Tracker) dist(tracks []*strack, dets []obs, fuse bool) [][]float64 {
 				continue
 			}
 			if t.cfg.Gate > 0 {
-				if z, _ := t.measure(s, d); t.kf.gate(&s.ks, z) > t.cfg.Gate {
+				if z, _ := t.measure(s, d); t.kf.poseGate(&s.ks, z, t.cfg.GateSlack[s.Class], t.cfg.GateFloor) > t.cfg.Gate {
 					c[i][j] = 1
 					continue
 				}

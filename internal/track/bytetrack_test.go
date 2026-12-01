@@ -279,3 +279,80 @@ func TestGateRejectsJump(t *testing.T) {
 		})
 	}
 }
+
+// oneID runs a person's boxes (one per frame) and returns the IDs they were given, and
+// whether the last frame had them tracked.
+func oneID(t *testing.T, cfg Config, boxes []detect.Det) (map[int]bool, bool) {
+	t.Helper()
+	r := &run{t: t, tr: New(cfg), started: map[int]string{}, ended: map[int]bool{}}
+	seen := map[int]bool{}
+	tracked := false
+	for f, b := range boxes {
+		tracked = false
+		for _, tk := range r.step(f, b).Tracks {
+			if tk.State == StateTracked {
+				seen[tk.ID], tracked = true, true
+			}
+		}
+	}
+	return seen, tracked
+}
+
+// A child standing still for 10 s breaks into a run: at 5 fps each frame moves them about
+// 0.4 of their height, more than their width, so boxes don't overlap from frame to frame.
+// Without GateSlack and FarMatch the track breaks every frame.
+func TestStandingStartRun(t *testing.T) {
+	t.Parallel()
+	const w, h = 0.02, 0.10
+	var boxes []detect.Det
+	for range 50 {
+		boxes = append(boxes, box("person", 0.85, 0.70, 0.50, w, h))
+	}
+	for i := 1; i <= 12; i++ { // 0.4 h per frame, leftwards (x in widths: h·9/16)
+		boxes = append(boxes, box("person", 0.85, 0.70-float32(i)*0.4*h*9/16, 0.50, w, h))
+	}
+	cfg := DefaultConfig(fps)
+	cfg.Aspect = 16.0 / 9
+	if ids, tracked := oneID(t, cfg, boxes); len(ids) != 1 || !tracked {
+		t.Fatalf("IDs %v, tracked at the end %v; want one, tracked", ids, tracked)
+	}
+	cfg.GateSlack, cfg.FarMatch, cfg.GateFloor = nil, 0, 0
+	if ids, tracked := oneID(t, cfg, boxes); len(ids) == 1 && tracked {
+		t.Fatal("without slack and far matching the run is followed: the test doesn't test anything")
+	}
+}
+
+// Crouching halves the box and moves its centre down by a quarter of the height; the feet
+// stay. The track goes on.
+func TestCrouchKeepsID(t *testing.T) {
+	t.Parallel()
+	var boxes []detect.Det
+	for range 30 {
+		boxes = append(boxes, box("person", 0.85, 0.5, 0.50, 0.05, 0.20))
+	}
+	for range 30 {
+		boxes = append(boxes, box("person", 0.85, 0.5, 0.55, 0.07, 0.10))
+	}
+	cfg := DefaultConfig(fps)
+	cfg.Aspect = 16.0 / 9
+	if ids, tracked := oneID(t, cfg, boxes); len(ids) != 1 || !tracked {
+		t.Fatalf("IDs %v, tracked at the end %v; want one, tracked", ids, tracked)
+	}
+}
+
+// A toddler crawling far away is 15 px tall; the detector's jitter of a few pixels is a
+// large part of that. GateFloor keeps the track.
+func TestTinyJitterKeepsID(t *testing.T) {
+	t.Parallel()
+	jitter := []float32{0, 0.004, -0.003, 0.005, -0.004, 0.002, -0.005, 0.003}
+	var boxes []detect.Det
+	for i := range 80 {
+		j := jitter[i%len(jitter)]
+		boxes = append(boxes, box("person", 0.85, 0.55-float32(i)*0.0007+j, 0.47+j/2, 0.02, 0.02+j))
+	}
+	cfg := DefaultConfig(fps)
+	cfg.Aspect = 16.0 / 9
+	if ids, tracked := oneID(t, cfg, boxes); len(ids) != 1 || !tracked {
+		t.Fatalf("IDs %v, tracked at the end %v; want one, tracked", ids, tracked)
+	}
+}

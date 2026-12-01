@@ -3,6 +3,7 @@ package scene
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/eduardpaul/goculus/internal/detect"
@@ -24,6 +25,9 @@ type Config struct {
 	// Ground: image points with their positions on the ground, in metres (4 or more). With
 	// it, positions, distances and speeds are on the ground plane, in metres.
 	Ground []GroundRef
+	// Verticals: things of known height standing on the ground (2 or more is best). With
+	// Ground, people's heights are measured (see geom.Metrology).
+	Verticals []geom.VerticalRef
 
 	Motion Motion
 	Zones  []ZoneConfig
@@ -43,16 +47,44 @@ type Motion struct {
 	MoveSpeed  float64       // above it (for 3 frames) → moving, arrived: 0.4 m/s, or 0.2 heights/s
 }
 
-// ZoneConfig is a named polygon on the image.
+// ZoneConfig is a named area: a polygon on the image (Polygon) or on the ground in metres
+// (Ground: measured, needs calibration).
 type ZoneConfig struct {
 	Name    string
 	Polygon geom.Polygon
+	Ground  geom.Polygon
 	Labels  []string      // nil: every label the scene follows
 	Inertia int           // consecutive frames inside before entering (3)
 	Leave   time.Duration // outside, lost or gone this long before leaving (3 s)
 	// Stationary: an object that stays still inside this long fires zone.stationary
 	// (once until it moves again). 0: never.
 	Stationary time.Duration
+	// Guard raises zone.approach as people come close (a pool, a barbecue). Needs ground
+	// calibration.
+	Guard *GuardConfig
+}
+
+// GuardConfig sets when people near a zone raise an alert, and how loud.
+type GuardConfig struct {
+	// Who: "child" (default): people classified as children, and undecided ones when
+	// UnknownAsChild (the default: when unsure, warn); "any": everyone.
+	Who            string
+	UnknownAsChild *bool
+	// Levels, from mild to severe; at least one. A person reaches a level when they are
+	// within its distance of the zone (0: inside it) or, moving towards it, would reach it
+	// within its ETA.
+	Notice, Warning, Critical *GuardLevel
+	// AdultNearby: with an adult this close (metres) to the person, critical is lowered to
+	// warning: someone is there. 0: off.
+	AdultNearby float64
+	Hold        time.Duration // a level holds this long after the cause goes (10 s)
+	Lead        time.Duration // how far ahead movement is projected for the ETA (1 s)
+}
+
+// GuardLevel is one alert level's thresholds.
+type GuardLevel struct {
+	Within float64       // metres from the zone's edge (0: inside)
+	ETA    time.Duration // reaching the zone within this (0: not used)
 }
 
 // PointConfig is a named spot (a light, a gate) whose level says how close the nearest
@@ -78,6 +110,7 @@ const (
 	defaultHold        = 5 * time.Second
 	defaultStep        = 0.1
 	maxGroundRMS       = 0.5 // metres: worse than this, the ground points disagree
+	maxVerticalError   = 0.3 // metres: a vertical measuring back further off is wrong
 	groundStillSpeed   = 0.15
 	groundMoveSpeed    = 0.4
 	imageStillSpeed    = 0.05
@@ -93,6 +126,9 @@ func (c Config) withDefaults() (Config, error) {
 		c.Aspect = defaultAspectRatio
 	}
 	calibrated := len(c.Ground) > 0
+	if len(c.Verticals) > 0 && !calibrated {
+		errs = append(errs, errors.New("verticals need the ground calibration"))
+	}
 	if c.Motion.Still == 0 {
 		c.Motion.Still = defaultStill
 	}
@@ -119,8 +155,23 @@ func (c Config) withDefaults() (Config, error) {
 			errs = append(errs, fmt.Errorf("zone %d: name %q missing or repeated", i, z.Name))
 		}
 		names[z.Name] = true
-		if err := z.Polygon.Validate(); err != nil {
-			errs = append(errs, fmt.Errorf("zone %s: %w", z.Name, err))
+		switch {
+		case (z.Polygon == nil) == (z.Ground == nil):
+			errs = append(errs, fmt.Errorf("zone %s: give either polygon (image) or ground (metres)", z.Name))
+		case z.Polygon != nil:
+			if err := z.Polygon.Validate(); err != nil {
+				errs = append(errs, fmt.Errorf("zone %s: %w", z.Name, err))
+			}
+		case len(z.Ground) < 3:
+			errs = append(errs, fmt.Errorf("zone %s: ground polygon needs at least 3 points", z.Name))
+		case !calibrated:
+			errs = append(errs, fmt.Errorf("zone %s: ground needs the camera's ground calibration", z.Name))
+		}
+		if z.Guard != nil {
+			errs = append(errs, z.Guard.check(z.Name, calibrated))
+			if z.Labels != nil && !slices.Contains(z.Labels, "person") { // it would never alarm
+				errs = append(errs, fmt.Errorf("zone %s: a guard watches people: add person to its labels", z.Name))
+			}
 		}
 		errs = append(errs, checkLabels("zone "+z.Name, z.Labels))
 		z.Inertia = max(z.Inertia, 0)
@@ -184,4 +235,43 @@ func labelSet(labels []string) map[string]bool {
 		m[l] = true
 	}
 	return m
+}
+
+const (
+	defaultGuardHold = 10 * time.Second
+	defaultGuardLead = time.Second
+)
+
+// check validates a guard and fills its defaults.
+func (g *GuardConfig) check(zone string, calibrated bool) error {
+	var errs []error
+	if !calibrated {
+		errs = append(errs, fmt.Errorf("zone %s: guard needs the camera's ground calibration", zone))
+	}
+	switch g.Who {
+	case "":
+		g.Who = "child"
+	case "child", "any":
+	default:
+		errs = append(errs, fmt.Errorf("zone %s: guard who %q, want child or any", zone, g.Who))
+	}
+	if g.UnknownAsChild == nil {
+		t := true
+		g.UnknownAsChild = &t
+	}
+	if g.Notice == nil && g.Warning == nil && g.Critical == nil {
+		errs = append(errs, fmt.Errorf("zone %s: guard needs at least one level", zone))
+	}
+	for _, l := range []*GuardLevel{g.Notice, g.Warning, g.Critical} {
+		if l != nil && (l.Within < 0 || l.ETA < 0) {
+			errs = append(errs, fmt.Errorf("zone %s: guard distances and ETAs can't be negative", zone))
+		}
+	}
+	if g.Hold == 0 {
+		g.Hold = defaultGuardHold
+	}
+	if g.Lead == 0 {
+		g.Lead = defaultGuardLead
+	}
+	return errors.Join(errs...)
 }

@@ -75,9 +75,16 @@ func calibrate(ctx context.Context, args []string, stdout, stderr io.Writer) err
 		}
 		g.draw(c, *step)
 	}
-	drawZones(c, sc)
+	drawZones(c, sc, g)
 	if err := drawPoints(c, sc, g); err != nil {
 		return err
+	}
+	var v *verticals
+	if g != nil && len(sc.Verticals) > 0 {
+		if v, err = checkVerticals(g, sc); err != nil {
+			return err
+		}
+		v.draw(c, g)
 	}
 
 	f, err := os.OpenFile(*out, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o640)
@@ -88,6 +95,7 @@ func calibrate(ctx context.Context, args []string, stdout, stderr io.Writer) err
 		return err
 	}
 	report(stdout, name, *out, b.Dx(), b.Dy(), g)
+	v.report(stdout, g)
 	return nil
 }
 
@@ -203,11 +211,84 @@ func (g *ground) residual(r scene.GroundRef) float64 {
 
 func mark(i int) string { return string(rune('A' + i%26)) }
 
-func drawZones(c *overlay.Canvas, sc scene.Config) {
+// drawZones draws image zones as they are and ground zones through the calibration
+// (their edges sampled, so they bend with the view).
+func drawZones(c *overlay.Canvas, sc scene.Config, g *ground) {
 	for _, z := range sc.Zones {
-		c.Polyline(z.Polygon, overlay.Cyan, 2, true)
-		c.Text(z.Polygon[0], "zone "+z.Name, overlay.Cyan)
+		pg := z.Polygon
+		if z.Ground != nil && g != nil {
+			pg = nil
+			for i, a := range z.Ground {
+				b := z.Ground[(i+1)%len(z.Ground)]
+				for k := range 20 {
+					t := float64(k) / 20
+					if p, ok := g.image(geom.Point{X: a.X + t*(b.X-a.X), Y: a.Y + t*(b.Y-a.Y)}); ok {
+						pg = append(pg, p)
+					}
+				}
+			}
+		}
+		if len(pg) == 0 {
+			continue
+		}
+		col := overlay.Cyan
+		label := "zone " + z.Name
+		if z.Guard != nil {
+			col, label = overlay.Red, label+" (guarded)"
+		}
+		c.Polyline(pg, col, 2, true)
+		c.Text(pg[0], label, col)
 	}
+}
+
+// verticals is the height calibration: the vertical references and how each measures back.
+type verticals struct {
+	refs []geom.VerticalRef
+	back []float64
+	m    *geom.Metrology
+}
+
+func checkVerticals(g *ground, sc scene.Config) (*verticals, error) {
+	m, back, err := geom.NewMetrology(g.toGround, sc.Aspect, sc.Verticals)
+	if err != nil {
+		return nil, err
+	}
+	return &verticals{refs: sc.Verticals, back: back, m: m}, nil
+}
+
+// draw shows each reference (orange, its height and what it measures back) and a 1.7 m
+// pole on every ground mark: a person standing there should reach its top.
+func (v *verticals) draw(c *overlay.Canvas, g *ground) {
+	for i, r := range v.refs {
+		c.Line(r.Bottom, r.Top, overlay.Orange, 3, 1)
+		c.Dot(r.Bottom, overlay.Orange, 4)
+		c.Text(geom.Point{X: r.Top.X + 0.008, Y: r.Top.Y}, fmt.Sprintf("V%d %.2fm, measures %.2fm", i+1, r.Height, v.back[i]), overlay.Orange)
+	}
+	for _, r := range g.refs {
+		if top, ok := v.m.Top(r.Image, 1.7); ok {
+			c.Line(r.Image, top, overlay.White, 2, 0.8)
+			c.Cross(top, overlay.White, 4)
+		}
+	}
+}
+
+func (v *verticals) report(w io.Writer, g *ground) {
+	if g == nil {
+		return
+	}
+	if v == nil {
+		fmt.Fprintln(w, `  no verticals: add 2 or more (wall corners, posts, door frames with a known height)
+  to measure people's heights: verticals: [{bottom: [x, y], top: [x, y], height: 2.4}]`)
+		return
+	}
+	fmt.Fprintf(w, "  %d vertical references:\n", len(v.refs))
+	for i, r := range v.refs {
+		fmt.Fprintf(w, "  V%d %.2f m measures %.2f m (%+.0f cm)\n", i+1, r.Height, v.back[i], 100*(v.back[i]-r.Height))
+	}
+	if len(v.refs) == 1 {
+		fmt.Fprintln(w, "  1 vertical: verticals are taken as straight up the image; add a second, far from it.")
+	}
+	fmt.Fprintln(w, "  White poles are 1.7 m tall on each ground mark: someone that tall standing there reaches the cross.")
 }
 
 func drawPoints(c *overlay.Canvas, sc scene.Config, g *ground) error {

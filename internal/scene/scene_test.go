@@ -343,3 +343,130 @@ func TestStrings(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+// A pool on the lawn, guarded for everyone: warning within 1.5 m.
+func poolGuard() Config {
+	return Config{Cam: "yard", Ground: lawn, Zones: []ZoneConfig{{
+		Name:   "pool",
+		Ground: geom.Polygon{{X: 1, Y: 5}, {X: 3, Y: 5}, {X: 3, Y: 8}, {X: 1, Y: 8}},
+		Labels: []string{"person"},
+		Guard:  &GuardConfig{Who: "any", Warning: &GuardLevel{Within: 1.5}, Hold: 10 * time.Second},
+	}}}
+}
+
+// A person's track breaks next to the pool (the tracker lost them) and a new one starts a
+// moment later, a few centimetres away: the new track continues the person and takes their
+// alert; the old one doesn't report "lost" or "none".
+func TestGuardContinuesBrokenTrack(t *testing.T) {
+	t.Parallel()
+	r := newRecorder(t, poolGuard())
+	stand := geom.Point{X: 2, Y: 4} // 1 m from the pool
+	f := 0
+	for ; f < 10; f++ {
+		r.frame(f, track.Result{Tracks: []track.Track{walker(t, 1, 0, stand, 0, 0)}})
+	}
+	if got := r.find(EventZoneApproach, 1); len(got) != 1 || got[0].Level != "warning" {
+		t.Fatalf("approach events %v", got)
+	}
+	old := walker(t, 1, 0, stand, 0, 0)
+	old.Last = at(f - 1)
+	r.frame(f, track.Result{Ended: []track.Track{old}})
+	f += 3
+	for end := f + 10; f < end; f++ {
+		r.frame(f, track.Result{Tracks: []track.Track{walker(t, 2, 0, geom.Point{X: 2.2, Y: 4}, 0, 0)}})
+	}
+	starts := r.find(EventObjectStart, 2)
+	if len(starts) != 1 || starts[0].Continues != 1 {
+		t.Fatalf("start of #2 %+v, want continues #1", starts)
+	}
+	if got := r.find(EventZoneApproach, 1); len(got) != 1 {
+		t.Fatalf("#1 reported again after it was continued: %v", got)
+	}
+	if got := r.find(EventZoneApproach, 2); len(got) != 0 {
+		t.Fatalf("#2 re-raised an alert it took over: %v", got)
+	}
+	if o := r.last.Objects[0]; o.ID != 2 || o.Continues != 1 {
+		t.Fatalf("object %+v", o)
+	}
+	// Far away or long after, no continuation.
+	gone := walker(t, 2, 0, geom.Point{X: 2.2, Y: 4}, 0, 0)
+	gone.Last = at(f - 1)
+	r.frame(f, track.Result{Ended: []track.Track{gone}})
+	f += 40 // 8 s
+	r.frame(f, track.Result{Tracks: []track.Track{walker(t, 3, 0, geom.Point{X: 2.2, Y: 4}, 0, 0)}})
+	r.frame(f+1, track.Result{Tracks: []track.Track{walker(t, 3, 0, geom.Point{X: 2.2, Y: 4}, 0, 0), walker(t, 4, 0, geom.Point{X: 5.5, Y: 1}, 0, 0)}})
+	for _, id := range []int{3, 4} {
+		if s := r.find(EventObjectStart, id); len(s) != 1 || s[0].Continues != 0 {
+			t.Fatalf("#%d start %+v, want no continuation", id, s)
+		}
+	}
+}
+
+// A guard on an image zone that reaches the horizon couldn't be measured on the ground and
+// would never alarm: refused.
+func TestGuardNeedsGround(t *testing.T) {
+	t.Parallel()
+	cfg := poolGuard()
+	cfg.Zones[0].Ground = nil
+	// The lawn's horizon is above the image (y ≈ −0.6): reach past it.
+	cfg.Zones[0].Polygon = geom.Polygon{{X: 0.2, Y: 0.9}, {X: 0.8, Y: 0.9}, {X: 0.8, Y: -0.8}, {X: 0.2, Y: -0.8}}
+	if _, err := New(cfg); err == nil {
+		t.Fatal("a guarded zone above the horizon accepted")
+	}
+	cfg.Zones[0].Polygon = geom.Polygon{{X: 0.2, Y: 0.9}, {X: 0.8, Y: 0.9}, {X: 0.7, Y: 0.6}, {X: 0.3, Y: 0.6}}
+	if _, err := New(cfg); err != nil {
+		t.Fatalf("a guarded zone on the lawn: %v", err)
+	}
+}
+
+// The tracker found a person's old track again after a new one had continued it: the old
+// one raises alerts again (it isn't left out as "continued").
+func TestGuardContinuedTrackComesBack(t *testing.T) {
+	t.Parallel()
+	r := newRecorder(t, poolGuard())
+	far, near := geom.Point{X: 5.5, Y: 1}, geom.Point{X: 2, Y: 4}
+	f := 0
+	for ; f < 5; f++ {
+		r.frame(f, track.Result{Tracks: []track.Track{walker(t, 1, 0, far, 0, 0)}})
+	}
+	lost := walker(t, 1, 0, far, 0, 0)
+	lost.State, lost.Last = track.StateLost, at(f-1)
+	r.frame(f, track.Result{Tracks: []track.Track{lost, walker(t, 2, 0, geom.Point{X: 5.6, Y: 1}, 0, 0)}})
+	if s := r.find(EventObjectStart, 2); len(s) != 1 || s[0].Continues != 1 {
+		t.Fatalf("#2 start %+v", s)
+	}
+	f++
+	// #1 is found again and walks to the pool; #2 is gone.
+	r.frame(f, track.Result{Tracks: []track.Track{walker(t, 1, 0, far, 0, 0)}, Ended: []track.Track{walker(t, 2, 0, geom.Point{X: 5.6, Y: 1}, 0, 0)}})
+	for f++; f < 15; f++ {
+		r.frame(f, track.Result{Tracks: []track.Track{walker(t, 1, 0, near, 0, 0)}})
+	}
+	if got := r.find(EventZoneApproach, 1); len(got) == 0 || got[len(got)-1].Level != "warning" {
+		t.Fatalf("#1 next to the pool: approach events %v, want a warning", got)
+	}
+}
+
+// A person's box cut by the frame (head above it, feet below it) isn't measured: an adult
+// walking under the camera would read as a child.
+func TestHeightSkipsCutBoxes(t *testing.T) {
+	t.Parallel()
+	s, err := New(Config{Cam: "yard", Ground: lawn, Verticals: []geom.VerticalRef{
+		{Bottom: geom.Point{X: 0.21, Y: 0.43}, Top: geom.Point{X: 0.20, Y: 0.28}, Height: 2.5},
+		{Bottom: geom.Point{X: 0.78, Y: 0.42}, Top: geom.Point{X: 0.79, Y: 0.28}, Height: 2.3},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	whole := detect.Det{X1: 0.45, X2: 0.55, Y1: 0.30, Y2: 0.80}
+	if h := s.height(whole); h <= 0 {
+		t.Fatalf("whole box: height %v", h)
+	}
+	for name, b := range map[string]detect.Det{
+		"head cut": {X1: 0.45, X2: 0.55, Y1: 0, Y2: 0.80},
+		"feet cut": {X1: 0.45, X2: 0.55, Y1: 0.30, Y2: 1},
+	} {
+		if h := s.height(b); h != 0 {
+			t.Errorf("%s: height %.2f, want none", name, h)
+		}
+	}
+}

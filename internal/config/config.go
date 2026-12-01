@@ -6,8 +6,10 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -73,6 +75,7 @@ type Record struct {
 type Detector struct {
 	Type   string   `yaml:"type"`
 	Model  string   `yaml:"model"`
+	Pose   string   `yaml:"pose"` // pose model: people's keypoints (posture, child or adult)
 	FPS    float64  `yaml:"fps"`
 	Decode string   `yaml:"decode"` // all | keyframes
 	Batch  int      `yaml:"batch"`
@@ -89,16 +92,17 @@ type Track struct {
 
 // Camera is one camera: its go2rtc streams and its scene.
 type Camera struct {
-	Detect   string             `yaml:"detect"`
-	Record   string             `yaml:"record"`
-	Latency  time.Duration      `yaml:"latency"`
-	Labels   []string           `yaml:"labels"`
-	MinScore map[string]float32 `yaml:"min_score"`
-	Ignore   []Polygon          `yaml:"ignore"`
-	Ground   []GroundRef        `yaml:"ground"`
-	Motion   Motion             `yaml:"motion"`
-	Zones    map[string]Zone    `yaml:"zones"`
-	Points   map[string]Point   `yaml:"points"`
+	Detect    string             `yaml:"detect"`
+	Record    string             `yaml:"record"`
+	Latency   time.Duration      `yaml:"latency"`
+	Labels    []string           `yaml:"labels"`
+	MinScore  map[string]float32 `yaml:"min_score"`
+	Ignore    []Polygon          `yaml:"ignore"`
+	Ground    []GroundRef        `yaml:"ground"`
+	Verticals []VerticalRef      `yaml:"verticals"`
+	Motion    Motion             `yaml:"motion"`
+	Zones     map[string]Zone    `yaml:"zones"`
+	Points    map[string]Point   `yaml:"points"`
 }
 
 // XY is a point written [x, y].
@@ -125,6 +129,45 @@ type GroundRef struct {
 	Ground XY `yaml:"ground"`
 }
 
+// VerticalRef is something of known height standing on the ground (a wall corner, a
+// post): its bottom and top on the image, and its height.
+type VerticalRef struct {
+	Bottom XY     `yaml:"bottom"`
+	Top    XY     `yaml:"top"`
+	Height Metres `yaml:"height"`
+}
+
+// Metres is a distance: a number of metres, or a string with a unit ("3m", "150cm").
+type Metres float64
+
+// UnmarshalYAML reads 3, 2.5, "3m", "150cm" or "0".
+func (m *Metres) UnmarshalYAML(n *yaml.Node) error {
+	var f float64
+	if err := n.Decode(&f); err == nil {
+		*m = Metres(f)
+		return nil
+	}
+	var s string
+	if err := n.Decode(&s); err != nil {
+		return fmt.Errorf("line %d: a distance (3, \"3m\", \"150cm\")", n.Line)
+	}
+	s = strings.TrimSpace(s)
+	scale := 1.0
+	switch {
+	case strings.HasSuffix(s, "cm"):
+		s, scale = strings.TrimSuffix(s, "cm"), 0.01
+	case strings.HasSuffix(s, "m"):
+		s = strings.TrimSuffix(s, "m")
+	}
+	// The whole number, nothing after it: "1,5m" or "5ft" must be errors, not 1 or 5 m.
+	f, err := strconv.ParseFloat(strings.TrimSpace(s), 64)
+	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+		return fmt.Errorf("line %d: bad distance %q (3, \"3m\", \"150cm\")", n.Line, n.Value)
+	}
+	*m = Metres(f * scale)
+	return nil
+}
+
 // Motion overrides the scene's motion thresholds.
 type Motion struct {
 	Still      time.Duration `yaml:"still"`
@@ -132,13 +175,41 @@ type Motion struct {
 	MoveSpeed  float64       `yaml:"move_speed"`
 }
 
-// Zone is a named polygon.
+// Zone is a named area: a polygon on the image, or on the ground in metres.
 type Zone struct {
 	Polygon    Polygon       `yaml:"polygon"`
+	Ground     Polygon       `yaml:"ground"`
+	Guard      *Guard        `yaml:"guard"`
 	Labels     []string      `yaml:"labels"`
 	Inertia    int           `yaml:"inertia"`
 	Leave      time.Duration `yaml:"leave"`
 	Stationary time.Duration `yaml:"stationary"`
+}
+
+// Guard raises alerts as people approach the zone (see scene.GuardConfig).
+type Guard struct {
+	Who            string        `yaml:"who"` // child (default) | any
+	UnknownAsChild *bool         `yaml:"unknown_as_child"`
+	Notice         *GuardLevel   `yaml:"notice"`
+	Warning        *GuardLevel   `yaml:"warning"`
+	Critical       *GuardLevel   `yaml:"critical"`
+	AdultNearby    Metres        `yaml:"adult_nearby"`
+	Hold           time.Duration `yaml:"hold"`
+	Lead           time.Duration `yaml:"lead"`
+}
+
+// GuardLevel is one level's thresholds: within a distance of the zone, or reaching it
+// within an ETA.
+type GuardLevel struct {
+	Within Metres        `yaml:"within"`
+	ETA    time.Duration `yaml:"eta"`
+}
+
+func (l *GuardLevel) scene() *scene.GuardLevel {
+	if l == nil {
+		return nil
+	}
+	return &scene.GuardLevel{Within: float64(l.Within), ETA: l.ETA}
 }
 
 // Point is a named spot, on the image (at) or on the ground (ground, metres).
@@ -283,12 +354,26 @@ func (c Camera) Scene(name string, aspect float64) scene.Config {
 	for _, g := range c.Ground {
 		sc.Ground = append(sc.Ground, scene.GroundRef{Image: g.Image.Point(), Ground: g.Ground.Point()})
 	}
+	for _, v := range c.Verticals {
+		sc.Verticals = append(sc.Verticals, geom.VerticalRef{Bottom: v.Bottom.Point(), Top: v.Top.Point(), Height: float64(v.Height)})
+	}
 	for _, n := range sortedKeys(c.Zones) {
 		z := c.Zones[n]
-		sc.Zones = append(sc.Zones, scene.ZoneConfig{
-			Name: n, Polygon: z.Polygon.Geom(), Labels: z.Labels,
-			Inertia: z.Inertia, Leave: z.Leave, Stationary: z.Stationary,
-		})
+		zc := scene.ZoneConfig{Name: n, Labels: z.Labels, Inertia: z.Inertia, Leave: z.Leave, Stationary: z.Stationary}
+		if z.Polygon != nil {
+			zc.Polygon = z.Polygon.Geom()
+		}
+		if z.Ground != nil {
+			zc.Ground = z.Ground.Geom()
+		}
+		if g := z.Guard; g != nil {
+			zc.Guard = &scene.GuardConfig{
+				Who: g.Who, UnknownAsChild: g.UnknownAsChild, AdultNearby: float64(g.AdultNearby),
+				Notice: g.Notice.scene(), Warning: g.Warning.scene(), Critical: g.Critical.scene(),
+				Hold: g.Hold, Lead: g.Lead,
+			}
+		}
+		sc.Zones = append(sc.Zones, zc)
 	}
 	for _, n := range sortedKeys(c.Points) {
 		p := c.Points[n]

@@ -14,6 +14,7 @@ mqtt:
 detector:
   type: hailo                    # needs a build with -tags hailo
   model: /models/yolo26m.hef     # or yolov8s_h8.hef, yolov11m.hef
+  # pose: /models/yolov8s_pose_h8.hef  # keypoints for people: posture, child or adult
   fps: 5                         # frames per second per camera
   decode: all                    # or keyframes (I-frames only: less CPU, 1–2 fps)
   # batch: 3                     # frames per detector call (default: number of cameras)
@@ -51,7 +52,23 @@ cameras:
       - {image: [0.78, 0.42], ground: [6, 9]}
       - {image: [0.21, 0.43], ground: [0, 9]}
       - {image: [0.4923, 0.6378], ground: [3, 4.5]}
+    # People's heights: 2 or more vertical edges of known height standing on the ground
+    # (wall corners, posts, door frames), image bottom and top.
+    verticals:
+      - {bottom: [0.21, 0.43], top: [0.20, 0.28], height: 2.5m}
+      - {bottom: [0.78, 0.42], top: [0.79, 0.28], height: 2.3m}
     motion: {still: 10s, still_speed: 0.15, move_speed: 0.4}   # m/s with ground
+    zones:
+      pool:                      # a ground polygon in metres (needs the calibration)
+        ground: [[1, 5], [3, 5], [3, 8], [1, 8]]
+        labels: [person]
+        guard:                   # zone.approach events and goculus/<cam>/guards/pool
+          who: child             # children, and people not yet told apart (or: any)
+          notice:   {within: 3m,   eta: 5s}
+          warning:  {within: 1.5m, eta: 2s}
+          critical: {within: 0m,   eta: 1s}
+          adult_nearby: 2m       # an adult this close lowers critical to warning
+          hold: 10s
     points:                      # lights: level 0–1 follows people, with lead and hold
       light_1: {ground: [1, 1], radius: 2.5, lead: 1s, hold: 8s}
       light_2: {ground: [5, 1], radius: 2.5, lead: 1s, hold: 8s}

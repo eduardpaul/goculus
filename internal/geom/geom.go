@@ -33,6 +33,24 @@ func (pg Polygon) Contains(p Point) bool {
 	return in
 }
 
+// Distance is how far p is from the polygon: 0 inside, else to the nearest edge.
+func (pg Polygon) Distance(p Point) float64 {
+	if pg.Contains(p) {
+		return 0
+	}
+	best := math.Inf(1)
+	for i, j := 0, len(pg)-1; i < len(pg); j, i = i, i+1 {
+		a, b := pg[j], pg[i]
+		dx, dy := b.X-a.X, b.Y-a.Y
+		t := 0.0
+		if l2 := dx*dx + dy*dy; l2 > 0 {
+			t = max(0, min(1, ((p.X-a.X)*dx+(p.Y-a.Y)*dy)/l2))
+		}
+		best = min(best, Dist(p, Point{X: a.X + t*dx, Y: a.Y + t*dy}))
+	}
+	return best
+}
+
 // Validate checks an image-space polygon: at least 3 points, all within 0–1.
 func (pg Polygon) Validate() error {
 	if len(pg) < 3 {

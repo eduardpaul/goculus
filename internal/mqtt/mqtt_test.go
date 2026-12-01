@@ -73,11 +73,12 @@ func TestFrame(t *testing.T) {
 		Objects: []scene.Object{cat, {ID: 4, Label: "teddy bear"}},
 		Zones:   []scene.ZoneState{{Zone: "lawn", Counts: map[string]int{"cat": 1}}},
 		Points:  []scene.PointState{{Point: "light_1", Level: 0.8, ID: 3}},
+		Guards:  []scene.GuardState{{Zone: "pool", Level: "warning", ID: 5}},
 	})
 	got := fc.take()
 	want := []string{
 		"goculus/back_yard/events", "goculus/back_yard/zones/lawn", "goculus/back_yard/points/light_1",
-		"goculus/back_yard/objects", "goculus/back_yard/labels/cat", "goculus/back_yard/labels/teddy_bear",
+		"goculus/back_yard/guards/pool", "goculus/back_yard/objects", "goculus/back_yard/labels/cat", "goculus/back_yard/labels/teddy_bear",
 	}
 	if ts := topics(got); len(ts) != len(want) {
 		t.Fatalf("topics %v, want %v", ts, want)
@@ -87,12 +88,15 @@ func TestFrame(t *testing.T) {
 			t.Fatalf("topic %d %s, want %s", i, m.topic, want[i])
 		}
 	}
-	if !got[1].retained || !got[2].retained || got[3].retained || got[0].qos != 1 || got[3].qos != 0 {
+	if !got[1].retained || !got[2].retained || !got[3].retained || got[4].retained || got[0].qos != 1 || got[3].qos != 1 || got[4].qos != 0 {
 		t.Fatalf("retain/qos %+v", got)
 	}
+	if got[3].payload != `{"zone":"pool","level":"warning","id":5}` {
+		t.Fatalf("guards/pool payload %s", got[3].payload)
+	}
 	var cats []scene.Object
-	if err := json.Unmarshal([]byte(got[4].payload), &cats); err != nil || len(cats) != 1 || cats[0].ID != 3 {
-		t.Fatalf("labels/cat payload %s", got[4].payload)
+	if err := json.Unmarshal([]byte(got[5].payload), &cats); err != nil || len(cats) != 1 || cats[0].ID != 3 {
+		t.Fatalf("labels/cat payload %s", got[5].payload)
 	}
 
 	// Next frame: the cat is gone, the bear stays → labels/cat gets one empty list.

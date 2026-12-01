@@ -31,6 +31,9 @@ type opts struct {
 	aspect       bool
 	occlusion    bool
 	maxLost      time.Duration
+	farMatch     float64
+	slack        float64
+	floor        float64
 }
 
 func main() {
@@ -44,6 +47,9 @@ func main() {
 	flag.Float64Var(&o.gate, "gate", track.DefaultConfig(5).Gate, "Config.Gate (chi² on position; 0 = off)")
 	flag.BoolVar(&o.aspect, "aspect", true, "set Config.Aspect from the frame size")
 	flag.BoolVar(&o.occlusion, "occlusion", true, "Config.Occlusion (anchor boxes covered from below on their top)")
+	flag.Float64Var(&o.farMatch, "farmatch", track.DefaultConfig(5).FarMatch, "Config.FarMatch (foot distance / height; 0 = off)")
+	flag.Float64Var(&o.slack, "slack", 0.15, "Config.GateSlack for people and animals (gate position std, × box height)")
+	flag.Float64Var(&o.floor, "floor", track.DefaultConfig(5).GateFloor, "Config.GateFloor (absolute gate std, image heights)")
 	flag.DurationVar(&o.maxLost, "maxlost", 3*time.Second, "Config.MaxLost")
 	flag.Parse()
 	if err := run(o, os.Stdout); err != nil {
@@ -73,6 +79,9 @@ func run(o opts, w io.Writer) error {
 		if tr == nil {
 			tc := track.DefaultConfig(o.fps)
 			tc.Gate = o.gate
+			tc.FarMatch = o.farMatch
+			tc.GateSlack = track.AgileSlack(o.slack)
+			tc.GateFloor = o.floor
 			tc.MaxLost = o.maxLost
 			tc.Occlusion = o.occlusion
 			if o.aspect && fr.H > 0 {
@@ -117,6 +126,9 @@ func run(o opts, w io.Writer) error {
 			}
 			for _, p := range out.Points {
 				fmt.Fprintf(w, "%s %s: %s\n", at, fr.Cam, p)
+			}
+			for _, g := range out.Guards {
+				fmt.Fprintf(w, "%s %s: %s\n", at, fr.Cam, g)
 			}
 		}
 		hm := ts.Format("15:04:05")

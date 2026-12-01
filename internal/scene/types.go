@@ -5,6 +5,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/eduardpaul/goculus/internal/person"
+
 	"github.com/eduardpaul/goculus/internal/geom"
 	"github.com/eduardpaul/goculus/internal/track"
 )
@@ -21,6 +23,7 @@ const (
 	EventZoneEnter        EventType = "zone.enter"
 	EventZoneLeave        EventType = "zone.leave"
 	EventZoneStationary   EventType = "zone.stationary"
+	EventZoneApproach     EventType = "zone.approach" // a guarded zone's alert level for a person changed
 )
 
 // MotionState is whether an object moves.
@@ -53,6 +56,20 @@ type Event struct {
 	StillFor float64     `json:"still_for,omitempty"` // zone.stationary: seconds still inside
 	Duration float64     `json:"duration,omitempty"`  // object.end: seconds tracked
 	Zones    []string    `json:"zones,omitempty"`     // object.end: zones visited
+
+	// zone.approach
+	Level       string   `json:"level,omitempty"`    // none, notice, warning, critical
+	Distance    *float64 `json:"distance,omitempty"` // metres from the zone's edge (0: inside)
+	ETA         *float64 `json:"eta,omitempty"`      // seconds to reach it at the current pace
+	AdultNearby bool     `json:"adult_nearby,omitempty"`
+	Lost        bool     `json:"lost,omitempty"` // the person isn't seen now: the level holds
+
+	// people
+	Continues int      `json:"continues,omitempty"` // the person's earlier track (it broke)
+	Child     *float64 `json:"child,omitempty"`     // probability of being a child, 0–1 (pose)
+	Class     string   `json:"class,omitempty"`     // child, adult, or empty while undecided
+	Posture   string   `json:"posture,omitempty"`
+	Height    float64  `json:"height,omitempty"` // metres, measured while standing
 }
 
 // Object is the current state of one tracked object.
@@ -72,6 +89,12 @@ type Object struct {
 	Occluded bool        `json:"occluded,omitempty"`
 	Zones    []string    `json:"zones,omitempty"`
 	Since    time.Time   `json:"since"`
+	// people
+	Continues int      `json:"continues,omitempty"` // the person's earlier track (it broke)
+	Child     *float64 `json:"child,omitempty"`     // probability of being a child, 0–1 (pose)
+	Class     string   `json:"class,omitempty"`     // child, adult, or empty while undecided
+	Posture   string   `json:"posture,omitempty"`
+	Height    float64  `json:"height,omitempty"` // metres, measured while standing
 }
 
 // ZoneState is a zone's occupancy by label.
@@ -89,13 +112,25 @@ type PointState struct {
 	ETA   *float64 `json:"eta,omitempty"`
 }
 
-// Output is what one frame changed: events, every object's state, and the zones and
-// points whose state changed.
+// GuardState is a guarded zone's alert: its most severe person (Level none when calm).
+type GuardState struct {
+	Zone     string   `json:"zone"`
+	Level    string   `json:"level"`
+	ID       int      `json:"id,omitempty"`
+	Distance *float64 `json:"distance,omitempty"`
+	ETA      *float64 `json:"eta,omitempty"`
+	Child    *float64 `json:"child,omitempty"`
+	Lost     bool     `json:"lost,omitempty"`
+}
+
+// Output is what one frame changed: events, every object's state, and the zones, points
+// and guards whose state changed.
 type Output struct {
 	Events  []Event
 	Objects []Object
 	Zones   []ZoneState
 	Points  []PointState
+	Guards  []GuardState
 }
 
 type object struct {
@@ -115,6 +150,24 @@ type object struct {
 
 	zones   map[string]*membership
 	visited []string
+
+	person    *person.Tracker // people only
+	continues int             // the earlier track this one continues (0: none)
+	succeeded bool            // a later track took over this one (lost, may still end)
+}
+
+// gone is a person whose track ended recently, for a new track to continue.
+type gone struct {
+	o   *object
+	end time.Time
+}
+
+// class is the person's class so far (Undecided for other labels).
+func (o *object) class() person.Class {
+	if o.person == nil {
+		return person.Undecided
+	}
+	return o.person.Class()
 }
 
 type membership struct {
@@ -129,6 +182,11 @@ type zone struct {
 	cfg    ZoneConfig
 	labels map[string]bool
 	counts map[string]int // last published
+	ground geom.Polygon   // on the ground, metres (nil without calibration)
+
+	guards        map[int]*guardTrack // per person
+	guardLast     guardState
+	guardReported bool
 }
 
 func (z *zone) accepts(label string) bool { return z.labels == nil || z.labels[label] }
@@ -170,6 +228,37 @@ func (e Event) String() string {
 	case e.Duration > 0:
 		fmt.Fprintf(&b, " after %.1fs zones %v", e.Duration, e.Zones)
 	}
+	if e.Level != "" {
+		fmt.Fprintf(&b, " level %s", e.Level)
+		if e.Distance != nil {
+			fmt.Fprintf(&b, " at %.1fm", *e.Distance)
+		}
+		if e.ETA != nil {
+			fmt.Fprintf(&b, " eta %.1fs", *e.ETA)
+		}
+		if e.AdultNearby {
+			b.WriteString(" adult-nearby")
+		}
+		if e.Lost {
+			b.WriteString(" lost")
+		}
+	}
+	if e.Continues > 0 {
+		fmt.Fprintf(&b, " continues #%d", e.Continues)
+	}
+	if e.Class != "" || e.Child != nil {
+		fmt.Fprintf(&b, " [%s", cmpOr(e.Class, "undecided"))
+		if e.Child != nil {
+			fmt.Fprintf(&b, " p=%.2f", *e.Child)
+		}
+		if e.Height > 0 {
+			fmt.Fprintf(&b, " %.2fm", e.Height)
+		}
+		if e.Posture != "" {
+			fmt.Fprintf(&b, " %s", e.Posture)
+		}
+		b.WriteString("]")
+	}
 	if e.Arrived {
 		b.WriteString(" arrived")
 	}
@@ -203,4 +292,30 @@ func (o Output) Labels() map[string][]Object {
 		m[obj.Label] = append(m[obj.Label], obj)
 	}
 	return m
+}
+
+func cmpOr(a, b string) string {
+	if a != "" {
+		return a
+	}
+	return b
+}
+
+// String is "guard pool warning #3 at 1.1m eta 2.0s".
+func (g GuardState) String() string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "guard %s %s", g.Zone, g.Level)
+	if g.ID > 0 {
+		fmt.Fprintf(&b, " #%d", g.ID)
+	}
+	if g.Distance != nil {
+		fmt.Fprintf(&b, " at %.1fm", *g.Distance)
+	}
+	if g.ETA != nil {
+		fmt.Fprintf(&b, " eta %.1fs", *g.ETA)
+	}
+	if g.Lost {
+		b.WriteString(" lost")
+	}
+	return b.String()
 }

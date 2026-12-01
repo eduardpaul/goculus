@@ -112,13 +112,15 @@ func (k kalman) update(s *kstate, z [4]float64) {
 }
 
 // gate is the squared Mahalanobis distance between the predicted box centre and the
-// measured one z, using the projected covariance of (cx, cy) (position only, 2 dof).
-func (k kalman) gate(s *kstate, z [4]float64) float64 {
+// measured one z, using the projected covariance of (cx, cy) (position only, 2 dof),
+// widened by slack × h and floor.
+func (k kalman) gate(s *kstate, z [4]float64, slack, floor float64) float64 {
 	r := k.wPos * s.mean[3]
-	a := s.cov[0][0] + r*r
+	sl := math.Hypot(slack*s.mean[3], floor)
+	a := s.cov[0][0] + r*r + sl*sl
 	b := s.cov[0][1]
 	c := s.cov[1][0]
-	d := s.cov[1][1] + r*r
+	d := s.cov[1][1] + r*r + sl*sl
 	det := a*d - b*c
 	if det <= 0 {
 		return 0
@@ -127,6 +129,41 @@ func (k kalman) gate(s *kstate, z [4]float64) float64 {
 	y := z[1] - s.mean[1]
 	// [x y]·S⁻¹·[x y]ᵀ with S⁻¹ = [[d, −b], [−c, a]] / det
 	return (x*(d*x-b*y) + y*(-c*x+a*y)) / det
+}
+
+// footGate is the squared Mahalanobis distance between the predicted foot point (bottom
+// centre: cx, cy + h/2) and the measured one, from the projected covariance (2 dof).
+// The feet stay put when a person crouches or stands up, while the box's centre jumps;
+// gating on the feet lets posture changes through and still stops a box that slides
+// sideways onto a parked car.
+func (k kalman) footGate(s *kstate, z [4]float64, slack, floor float64) float64 {
+	r := k.wPos * s.mean[3]
+	c := s.cov
+	// S = P[:4,:4] + R, then J·S·Jᵀ with J = [[1,0,0,0],[0,1,0,½]].
+	s00 := c[0][0] + r*r
+	s11 := c[1][1] + r*r
+	s33 := c[3][3] + r*r
+	sl := math.Hypot(slack*s.mean[3], floor)
+	a := s00 + sl*sl
+	b := c[0][1] + 0.5*c[0][3]
+	d := s11 + c[1][3] + 0.25*s33 + sl*sl
+	det := a*d - b*b
+	if det <= 0 {
+		return 0
+	}
+	x := z[0] - s.mean[0]
+	y := (z[1] + z[3]/2) - (s.mean[1] + s.mean[3]/2)
+	return (x*(d*x-b*y) + y*(-b*x+a*y)) / det
+}
+
+// poseGate is the gate used to match: the smaller of the centre and foot distances. The
+// feet stay put when a person crouches or stands up (the centre jumps); the centre stays put
+// when the box's bottom is cut or merged with an overlapping object (the feet jump). Both
+// include x, so a box sliding sideways onto another object is still refused. slack is an
+// extra position std relative to the box height (Config.GateSlack), floor an absolute one
+// (Config.GateFloor).
+func (k kalman) poseGate(s *kstate, z [4]float64, slack, floor float64) float64 {
+	return min(k.gate(s, z, slack, floor), k.footGate(s, z, slack, floor))
 }
 
 // inv4 inverts a 4×4 matrix by Gauss–Jordan elimination with partial pivoting.

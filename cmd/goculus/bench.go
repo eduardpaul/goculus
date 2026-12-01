@@ -49,6 +49,7 @@ type benchOpts struct {
 	config            string
 	set               map[string]bool // flags given on the command line
 	detType, model    string
+	pose              string
 	batch             int
 	fps, score, gate  float64
 	keyframes, track  bool
@@ -65,6 +66,7 @@ func parseBench(args []string, stderr io.Writer) (benchOpts, error) {
 	fs.StringVar(&o.config, "config", "", "config.yaml: run the cameras' scenes (zones, points) and print their events")
 	fs.StringVar(&o.detType, "detector", "hailo", "detector type")
 	fs.StringVar(&o.model, "model", "", "model file")
+	fs.StringVar(&o.pose, "pose", "", "pose model file (keypoints for people)")
 	fs.IntVar(&o.batch, "batch", 0, "frames per detector call (0: one per camera)")
 	fs.Float64Var(&o.fps, "fps", 5, "frames per second per camera")
 	fs.BoolVar(&o.keyframes, "keyframes", false, "decode only I-frames")
@@ -190,7 +192,7 @@ func bench(ctx context.Context, args []string, stderr io.Writer) error {
 	err = pipeline.Run(ctx, pipeline.Config{
 		Cameras: cams,
 		Open: func() (detect.Detector, error) {
-			d, err := detect.New(detect.Config{Type: o.detType, Model: o.model, Batch: o.batch})
+			d, err := detect.New(detect.Config{Type: o.detType, Model: o.model, Pose: o.pose, Batch: o.batch})
 			if err == nil {
 				lg.Printf("detector: %s (loaded in %s)", d, time.Since(t0).Round(time.Millisecond))
 			}

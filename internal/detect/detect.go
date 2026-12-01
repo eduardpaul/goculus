@@ -13,7 +13,39 @@ type Det struct {
 	Y1    float32 `json:"y1"`
 	X2    float32 `json:"x2"`
 	Y2    float32 `json:"y2"`
+	// Keypoints of a person (pose models): the 17 COCO keypoints, in the same coordinates
+	// as the box; nil when the detector gives none.
+	Keypoints []Keypoint `json:"kp,omitempty"`
 }
+
+// Keypoint is a body point and how sure the model is of it (0–1; low when hidden).
+type Keypoint struct {
+	X     float32 `json:"x"`
+	Y     float32 `json:"y"`
+	Score float32 `json:"s"`
+}
+
+// The 17 COCO keypoints, in order.
+const (
+	KpNose = iota
+	KpLeftEye
+	KpRightEye
+	KpLeftEar
+	KpRightEar
+	KpLeftShoulder
+	KpRightShoulder
+	KpLeftElbow
+	KpRightElbow
+	KpLeftWrist
+	KpRightWrist
+	KpLeftHip
+	KpRightHip
+	KpLeftKnee
+	KpRightKnee
+	KpLeftAnkle
+	KpRightAnkle
+	NumKeypoints
+)
 
 // Foot is the bottom centre of the box: where a person or a pet stands.
 func (d Det) Foot() (x, y float32) { return (d.X1 + d.X2) / 2, d.Y2 }
@@ -53,6 +85,13 @@ func (lb Letterbox) Unbox(d Det) (Det, bool) {
 	fx := func(v float32) float32 { return clamp((v*sz - float32(lb.PadX)) / cw) }
 	fy := func(v float32) float32 { return clamp((v*sz - float32(lb.PadY)) / ch) }
 	d.X1, d.Y1, d.X2, d.Y2 = fx(d.X1), fy(d.Y1), fx(d.X2), fy(d.Y2)
+	if d.Keypoints != nil {
+		kps := make([]Keypoint, len(d.Keypoints))
+		for i, k := range d.Keypoints {
+			kps[i] = Keypoint{X: fx(k.X), Y: fy(k.Y), Score: k.Score}
+		}
+		d.Keypoints = kps
+	}
 	return d, d.X2 > d.X1 && d.Y2 > d.Y1
 }
 

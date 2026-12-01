@@ -15,6 +15,7 @@ import (
 
 	"github.com/eduardpaul/goculus/internal/detect"
 	"github.com/eduardpaul/goculus/internal/geom"
+	"github.com/eduardpaul/goculus/internal/person"
 	"github.com/eduardpaul/goculus/internal/track"
 )
 
@@ -24,7 +25,10 @@ type Scene struct {
 	cfg      Config
 	labels   map[string]bool
 	ground   *geom.Homography
+	front    float64         // the sign of ground.Side on the calibration marks (this side of the horizon)
+	metro    *geom.Metrology // heights (ground + verticals)
 	objects  map[int]*object
+	gone     []gone // people whose tracks ended recently (continuation)
 	zones    []*zone
 	points   []*point
 	occupied bool // occupancy published at least once
@@ -51,9 +55,37 @@ func New(cfg Config) (*Scene, error) {
 			return nil, fmt.Errorf("scene %s: ground points disagree by %.2f m (rms): check them", cfg.Cam, rms)
 		}
 		s.ground = &h
+		s.front = math.Copysign(1, h.Side(cfg.Ground[0].Image))
+		if len(cfg.Verticals) > 0 {
+			m, back, err := geom.NewMetrology(h, cfg.Aspect, cfg.Verticals)
+			if err != nil {
+				return nil, fmt.Errorf("scene %s: verticals: %w", cfg.Cam, err)
+			}
+			for i, b := range back {
+				if math.Abs(b-cfg.Verticals[i].Height) > maxVerticalError {
+					return nil, fmt.Errorf("scene %s: vertical %d measures %.2f m but is %.2f m: check it",
+						cfg.Cam, i+1, b, cfg.Verticals[i].Height)
+				}
+			}
+			s.metro = m
+		}
 	}
 	for _, zc := range cfg.Zones {
-		s.zones = append(s.zones, &zone{cfg: zc, labels: labelSet(zc.Labels)})
+		z := &zone{cfg: zc, labels: labelSet(zc.Labels), ground: zc.Ground}
+		if z.ground == nil && s.ground != nil { // an image polygon maps exactly (lines stay lines)
+			for _, p := range zc.Polygon {
+				g, ok := s.toGround(p)
+				if !ok {
+					z.ground = nil
+					break
+				}
+				z.ground = append(z.ground, g)
+			}
+		}
+		if zc.Guard != nil && z.ground == nil { // a guard without ground would never alarm
+			return nil, fmt.Errorf("scene: zone %s: the guard needs the zone on the ground, and its polygon reaches the horizon: draw it lower, or give ground coordinates", zc.Name)
+		}
+		s.zones = append(s.zones, z)
 	}
 	for _, pc := range cfg.Points {
 		p := &point{cfg: pc, labels: labelSet(pc.Labels)}
@@ -61,7 +93,7 @@ func New(cfg Config) (*Scene, error) {
 		case pc.Ground != nil:
 			p.at = *pc.Ground
 		case s.ground != nil:
-			g, ok := s.ground.Apply(*pc.At)
+			g, ok := s.toGround(*pc.At)
 			if !ok {
 				return nil, fmt.Errorf("scene %s: point %s is on the horizon", cfg.Cam, pc.Name)
 			}
@@ -121,6 +153,7 @@ func (s *Scene) Update(ts time.Time, res track.Result) Output {
 			s.end(&out, ts, o)
 		}
 	}
+	s.guards(&out, ts)
 	s.occupancy(&out)
 	s.levels(&out, ts)
 	out.Objects = s.snapshot()
@@ -139,9 +172,26 @@ func (s *Scene) object(tk track.Track) (*object, bool) {
 	o.pos = geom.Point{X: float64(fx), Y: float64(fy)}
 	o.groundPos, o.onGround = geom.Point{}, false
 	if s.ground != nil {
-		o.groundPos, o.onGround = s.ground.Apply(o.pos)
+		o.groundPos, o.onGround = s.toGround(o.pos)
+	}
+	if !ok && tk.Label == "person" {
+		s.continueFrom(o, tk.Last)
+	}
+	if o.succeeded && tk.State == track.StateTracked {
+		// The tracker found the old track again: it is the person (again). Its guard
+		// alerts went to the successor; it raises its own from now on.
+		o.succeeded = false
 	}
 	o.speed = s.speedOf(tk, o.pos)
+	if tk.Label == "person" && tk.State == track.StateTracked && tk.Keypoints != nil {
+		if o.person == nil {
+			o.person = &person.Tracker{}
+		}
+		height := s.height(tk.Box)
+		d := tk.Box
+		d.Keypoints = tk.Keypoints
+		o.person.Add(person.Observe(d, s.cfg.Aspect, height))
+	}
 	return o, !ok
 }
 
@@ -151,8 +201,8 @@ func (s *Scene) speedOf(tk track.Track, foot geom.Point) float64 {
 	vx, vy := float64(tk.VX), float64(tk.VY)
 	if s.ground != nil {
 		const dt = 0.2 // a short step, so the homography is close to linear over it
-		g0, ok0 := s.ground.Apply(foot)
-		g1, ok1 := s.ground.Apply(geom.Point{X: foot.X + vx*dt, Y: foot.Y + vy*dt})
+		g0, ok0 := s.toGround(foot)
+		g1, ok1 := s.toGround(geom.Point{X: foot.X + vx*dt, Y: foot.Y + vy*dt})
 		if !ok0 || !ok1 {
 			return 0
 		}
@@ -217,7 +267,14 @@ func (s *Scene) inZones(out *Output, ts time.Time, o *object) {
 			o.zones[z.cfg.Name] = m
 		}
 		if o.track.State == track.StateTracked {
-			if z.cfg.Polygon.Contains(o.pos) {
+			inside := false
+			switch {
+			case z.cfg.Polygon != nil:
+				inside = z.cfg.Polygon.Contains(o.pos)
+			case o.onGround:
+				inside = z.ground.Contains(o.groundPos)
+			}
+			if inside {
 				m.insideFrames++
 				m.lastInside = ts
 			} else {
@@ -279,6 +336,82 @@ func (s *Scene) end(out *Output, ts time.Time, o *object) {
 	e.Zones = o.visited
 	out.Events = append(out.Events, e)
 	delete(s.objects, o.id)
+	if o.label == "person" && !o.succeeded {
+		s.gone = append(s.gone, gone{o: o, end: o.track.Last})
+	}
+}
+
+// A track breaks when the tracker can't follow a person (someone stands up and walks off
+// in one frame, two people cross, the detector misses a few frames). A new person track
+// that starts where a person was lost or ended moments ago continues that person: it takes
+// their child/adult evidence and their guard alerts, so a child doesn't become "undecided"
+// (or an adult a child) and an alert doesn't restart, every time the track breaks.
+const (
+	continueWithin = 5 * time.Second // since the person was last seen
+	continueRadius = 1.5             // metres on the ground (calibrated cameras)
+	continueImage  = 1.0             // else box heights in the image
+)
+
+// continueFrom makes the new person o, first seen at now, continue the nearest person lost
+// or gone within continueWithin and continueRadius, if any.
+func (s *Scene) continueFrom(o *object, now time.Time) {
+	kept := s.gone[:0]
+	for _, g := range s.gone {
+		if now.Sub(g.end) <= continueWithin {
+			kept = append(kept, g)
+		}
+	}
+	s.gone = kept
+	var best *object
+	bestD := math.Inf(1)
+	try := func(c *object, last time.Time) {
+		if c == o || c.succeeded || now.Sub(last) > continueWithin {
+			return
+		}
+		if d, ok := s.continueDist(o, c); ok && d < bestD {
+			best, bestD = c, d
+		}
+	}
+	for _, c := range s.objects {
+		if c.label == "person" && c.track.State == track.StateLost {
+			try(c, c.track.Last)
+		}
+	}
+	for _, g := range s.gone {
+		try(g.o, g.end)
+	}
+	if best == nil {
+		return
+	}
+	best.succeeded = true
+	o.continues = best.id
+	o.arrived = best.arrived
+	if best.person != nil {
+		o.person = best.person.Clone()
+	}
+	for _, z := range s.zones {
+		if gt := z.guards[best.id]; gt != nil {
+			delete(z.guards, best.id)
+			gt.ended = false
+			z.guards[o.id] = gt
+		}
+	}
+}
+
+// continueDist is how far c was last seen from where o starts: metres on the ground when
+// both are on it, else image distance in c's box heights. ok is false beyond the limit.
+func (s *Scene) continueDist(o, c *object) (float64, bool) {
+	if o.onGround && c.onGround {
+		d := geom.Dist(o.groundPos, c.groundPos)
+		return d, d <= continueRadius
+	}
+	h := float64(c.track.Box.Y2 - c.track.Box.Y1)
+	if h <= 0 {
+		return 0, false
+	}
+	a, b := s.imageUnits(o.pos), s.imageUnits(c.pos)
+	d := math.Hypot(a.X-b.X, a.Y-b.Y) / h
+	return d, d <= continueImage
 }
 
 // occupancy reports zones whose counts changed (all of them the first time).
@@ -351,11 +484,37 @@ func (s *Scene) nearest(p *point) (best float64, id int, eta *float64) {
 	return best, id, eta
 }
 
+// toGround maps an image point to the ground; false at or beyond the horizon (there the
+// homography mirrors points to places that aren't real) or without calibration.
+func (s *Scene) toGround(p geom.Point) (geom.Point, bool) {
+	if s.ground == nil || s.ground.Side(p)*s.front <= 0 {
+		return geom.Point{}, false
+	}
+	return s.ground.Apply(p)
+}
+
+// edgeMargin is how close to the image's top or bottom edge a box may reach and still be
+// measured: closer, the box is probably cut (a head above the frame, feet below it).
+const edgeMargin = 0.01
+
+// height is the standing height of a person's box, measured up the true vertical from the
+// feet to the box's top row; 0 without height calibration, or when the box touches the top
+// or bottom edge: cut by the frame, it would measure an adult walking under the camera as
+// a child.
+func (s *Scene) height(b detect.Det) float64 {
+	if s.metro == nil || b.Y1 <= edgeMargin || b.Y2 >= 1-edgeMargin {
+		return 0
+	}
+	cx := float64(b.X1+b.X2) / 2
+	return s.metro.HeightToRow(geom.Point{X: cx, Y: float64(b.Y2)}, float64(b.Y1))
+}
+
 // place maps an image point to where distances are measured: the ground, or image
 // heights.
+
 func (s *Scene) place(p geom.Point) (geom.Point, bool) {
 	if s.ground != nil {
-		return s.ground.Apply(p)
+		return s.toGround(p)
 	}
 	return s.imageUnits(p), true
 }
@@ -384,10 +543,16 @@ func (s *Scene) view(o *object) Object {
 		X: round3(o.pos.X), Y: round3(o.pos.Y),
 		VX: round3(float64(o.track.VX)), VY: round3(float64(o.track.VY)), Speed: round2(o.speed),
 		State: o.state, Arrived: o.arrived, Lost: o.track.State == track.StateLost,
-		Occluded: o.track.Occluded, Since: o.first,
+		Occluded: o.track.Occluded, Since: o.first, Continues: o.continues,
 	}
 	if o.onGround {
 		v.Ground = &geom.Point{X: round2(o.groundPos.X), Y: round2(o.groundPos.Y)}
+	}
+	if o.person != nil {
+		v.Child = ptr(round2(o.person.Score()))
+		v.Class = string(o.person.Class())
+		v.Posture = string(o.person.Posture())
+		v.Height = round2(o.person.Height())
 	}
 	for name, m := range o.zones {
 		if m.in {
@@ -403,6 +568,7 @@ func (s *Scene) event(typ EventType, ts time.Time, o *object) Event {
 	return Event{
 		Type: typ, Cam: s.cfg.Cam, TS: ts, ID: o.id, Label: o.label, Score: v.Score,
 		X: v.X, Y: v.Y, Ground: v.Ground, Speed: v.Speed, Arrived: o.arrived, Occluded: v.Occluded,
+		Continues: o.continues, Child: v.Child, Class: v.Class, Posture: v.Posture, Height: v.Height,
 	}
 }
 

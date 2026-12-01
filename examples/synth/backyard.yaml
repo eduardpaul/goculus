@@ -1,0 +1,176 @@
+# A synthetic backyard modelled on a real one: tiled patio in front, a covered pool along
+# the left wall, lawn on the right, a barbecue house at the back right, a shower post.
+# Metres; origin at the house corner under the camera, x along the house, y into the
+# garden. Run: go run ./tools/synth -scene examples/synth/backyard.yaml -out /tmp/backyard
+
+camera:
+  pos: [0.8, -0.8, 5.0]          # high in the near-left corner (a first-floor terrace)
+  look_at: [5.5, 7.0, 0]
+  hfov: 105                      # wide-angle
+  width: 1280
+  height: 720
+  k1: 0                          # radial distortion (try -0.08 for a barrel lens)
+fps: 5
+duration: 150s
+sky: [120, 170, 235]
+ground: [78, 92, 60]          # beyond the walls: the neighbours
+
+regions:                         # later ones are drawn on top
+  - {name: patio, polygon: [[0,0],[9.5,0],[9.5,4.1],[0,4.1]], color: [176,170,164], tile: 0.6, grout: [128,124,120]}
+  - {name: drain, polygon: [[3.2,3.9],[9.5,3.9],[9.5,4.1],[3.2,4.1]], color: [95,98,100], tile: 0.04, grout: [60,62,64]}
+  - {name: coping, polygon: [[0,4.1],[5.0,4.1],[5.0,13.2],[0,13.2]], color: [190,186,178], tile: 0.5, grout: [160,156,150]}
+  - {name: pool, polygon: [[0.6,4.6],[4.6,4.6],[4.6,12.8],[0.6,12.8]], color: [222,200,150]}
+  - {name: lawn, polygon: [[5.0,4.1],[9.5,4.1],[9.5,13.0],[5.0,13.0]], color: [40,92,30], grain: 0.35}
+  - {name: slab, polygon: [[7.6,4.1],[9.5,4.1],[9.5,6.2],[7.6,6.2]], color: [150,120,105], tile: 0.9, grout: [110,90,80]}
+  - {name: bbq_floor, polygon: [[5.0,13.0],[9.5,13.0],[9.5,15],[5.0,15]], color: [160,105,80], tile: 0.4, grout: [120,80,60]}
+
+walls:
+  - {from: [0,0], to: [0,15], top: 2.4, color: [228,204,150], block: [0.6, 0.25]}
+  - {from: [0,15], to: [5.5,15], top: 2.4, color: [228,204,150], block: [0.6, 0.25]}
+  - {from: [9.5,15], to: [9.5,0], top: 2.2, color: [222,196,140], block: [0.6, 0.25]}
+  # the barbecue house: front face (y = 13.3) with the kitchen and hearth openings, side
+  - from: [5.5,13.3]
+    to: [9.5,13.3]
+    top: 2.5
+    color: [214,190,150]
+    openings:
+      - {s0: 0.3, s1: 1.6, z0: 1.0, z1: 2.1, color: [70,60,50]}
+      - {s0: 2.0, s1: 3.6, z0: 0.6, z1: 2.1, color: [45,38,32]}
+  - {from: [5.5,15], to: [5.5,13.3], top: 2.5, color: [205,182,142]}
+
+posts:
+  - {at: [9.2, 12.3], radius: 0.03, height: 2.3, color: [170,175,180]}   # shower
+
+marks:                           # what you'd measure with a tape
+  ground:                        # coping corners, tile corners, the lawn's corner
+    - [0.0, 4.1]
+    - [5.0, 4.1]
+    - [5.0, 13.2]
+    - [0.0, 13.2]
+    - [3.0, 1.2]
+    - [8.4, 2.4]
+    - [9.5, 13.0]
+  verticals:                     # things of known height
+    - {at: [0, 15], height: 2.4}         # back-left wall corner
+    - {at: [5.5, 13.3], height: 2.5}     # barbecue house corner
+    - {at: [9.2, 12.3], height: 2.3}     # shower post
+  noise: 0.02                    # tape error, metres
+  click: 0.0015                  # error reading the image
+
+zones:
+  pool:
+    ground: [[0.6,4.6],[4.6,4.6],[4.6,12.8],[0.6,12.8]]
+    labels: [person]
+    guard:
+      who: child
+      notice: {within: 3m, eta: 5s}
+      warning: {within: 1.5m, eta: 2s}
+      critical: {within: 0m, eta: 1s}
+      adult_nearby: 2m
+      hold: 10s
+  bbq:
+    ground: [[5.5,12.0],[9.5,12.0],[9.5,15],[5.5,15]]
+    labels: [person]
+    guard:
+      who: child
+      notice: {within: 1.5m, eta: 3s}
+      warning: {within: 0m, eta: 1s}
+      adult_nearby: 2m
+      hold: 10s
+
+points:
+  light_1: {ground: [1.0, 2.0], radius: 2.5}
+  light_2: {ground: [7.5, 2.0], radius: 2.5}
+  light_3: {ground: [7.5, 9.0], radius: 2.5}
+  light_4: {ground: [7.5, 12.5], radius: 2.0}
+
+people:
+  # 1. An adult walks to the barbecue, crouches there 10 s, walks back.
+  - name: dad
+    kind: adult
+    height: 1.78
+    shirt: [40, 70, 140]
+    pants: [50, 50, 60]
+    skin: [210, 170, 140]
+    path:
+      - {t: 0s, at: [2.0, 1.0]}
+      - {t: 12s, at: [7.0, 12.5]}
+      - {t: 14s, at: [7.0, 12.6], posture: crouch}
+      - {t: 24s, at: [7.0, 12.6]}
+      - {t: 34s, at: [6.0, 3.0]}
+      - {t: 44s, at: [6.0, 3.0]}
+      # 2b. ...then hurries to the toddler at the pool
+      - {t: 46.5s, at: [3.4, 3.9]}
+      - {t: 60s, at: [3.4, 3.9]}
+      - {t: 68s, at: [8.0, 1.5]}
+      # 4b. ...goes to the crawling toddler
+      - {t: 100s, at: [8.0, 1.5]}
+      - {t: 104s, at: [5.8, 7.2]}
+      - {t: 112s, at: [5.8, 7.2]}
+      - {t: 120s, at: [9.0, 1.0]}
+  # 2. A toddler walks alone from the patio to the pool's edge and onto the cover.
+  - name: toddler
+    kind: toddler
+    height: 0.85
+    shirt: [230, 90, 90]
+    pants: [240, 230, 120]
+    skin: [225, 185, 155]
+    path:
+      - {t: 34s, at: [3.0, 1.0]}
+      - {t: 41s, at: [2.6, 4.4]}
+      - {t: 44s, at: [2.6, 4.9]}
+      - {t: 47s, at: [2.6, 4.9]}
+      - {t: 50s, at: [3.0, 3.6]}
+      - {t: 60s, at: [3.0, 3.6]}
+      - {t: 68s, at: [7.6, 1.6]}
+  # 3. A child runs at the pool from the lawn and stops half a metre short.
+  - name: child
+    kind: child
+    height: 1.15
+    shirt: [90, 180, 90]
+    pants: [40, 40, 120]
+    skin: [215, 175, 145]
+    path:
+      - {t: 72s, at: [8.5, 7.5]}
+      - {t: 75s, at: [8.4, 7.6]}
+      - {t: 76.4s, at: [5.1, 7.9]}
+      - {t: 80s, at: [5.1, 7.9]}
+      - {t: 86s, at: [8.8, 3.0]}
+  # 4. A toddler crawls across the lawn towards the pool.
+  - name: crawler
+    kind: toddler
+    height: 0.8
+    shirt: [250, 200, 60]
+    pants: [250, 200, 60]
+    skin: [225, 185, 155]
+    path:
+      - {t: 88s, at: [8.5, 7.0], posture: crawl}
+      - {t: 103s, at: [5.4, 7.2], posture: crawl}
+      - {t: 108s, at: [5.4, 7.2], posture: sit}
+      - {t: 112s, at: [5.4, 7.2]}
+      - {t: 120s, at: [8.8, 1.2]}
+  # 5. An adult kneels at the pool's edge to clean it (an adult: no alarm).
+  - name: mum
+    kind: adult
+    height: 1.65
+    shirt: [200, 60, 140]
+    pants: [70, 60, 55]
+    skin: [215, 175, 145]
+    path:
+      - {t: 120s, at: [9.0, 2.0]}
+      - {t: 126s, at: [5.4, 10.0]}
+      - {t: 127s, at: [5.3, 10.0], posture: crouch}
+      - {t: 140s, at: [5.3, 10.0]}
+      - {t: 148s, at: [8.8, 2.0]}
+  # 6. A child alone at the barbecue.
+  - name: child2
+    kind: child
+    height: 1.2
+    shirt: [250, 140, 40]
+    pants: [60, 60, 70]
+    skin: [205, 165, 135]
+    path:
+      - {t: 128s, at: [8.8, 5.0]}
+      - {t: 136s, at: [7.6, 12.6]}
+      - {t: 144s, at: [7.6, 12.6]}
+      - {t: 150s, at: [8.8, 6.0]}

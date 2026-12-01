@@ -302,9 +302,39 @@ Departures from the reference, and why:
     `TestOccludedFromBelowKeepsTrack` (the real sequence), `TestWalkingBehindCar`,
     `TestAnchoringEnds`.
 
+- **People change shape and speed; cars don't (on by default).** The backyard scenario
+  (see Synthetic scenes) broke the tracker in ways the street never did:
+  - *Posture:* someone crouching halves their box and drops its centre by a quarter of
+    their height in a frame; the centre gate refused it, the track ended and the new one
+    knew nothing (an adult cleaning the pool became an undecided person, and an alarm).
+    The gate now takes the smaller of the **centre** and **foot** distances: the feet
+    stay put through a crouch, the centre stays put when a box's bottom is cut by an
+    overlap. Both include x, so a box sliding onto a neighbour is still refused.
+  - *Sudden starts:* a track that stood still is sure of its place to a few pixels; a
+    child breaking into a run (0.4 of their height per frame at 5 fps) leaves the gate in
+    one frame. `GateSlack` adds a position uncertainty of 0.15 × the box height, **for
+    people and animals only**: a car can't jump like that, and a parked car must keep
+    refusing boxes passing in front (with slack on cars, the street replay's ID switches
+    come back).
+  - *Tiny boxes:* the Kalman noise is relative to the box height, while a detector's
+    jitter is a few pixels whatever the size: a toddler 15 px tall far across the lawn
+    jittered out of their own gate. `GateFloor` adds an absolute 0.005 (of the image
+    height).
+  - *No overlap:* fast movers' boxes don't overlap from frame to frame. **Far matching**
+    (`FarMatch` 0.8) gives tracks and high detections IoU left unmatched a second chance
+    by foot distance relative to the track's height, within the gate, if the box's height
+    changed less than ×1.5 (a fragment cut by an overlap doesn't qualify). Lost tracks
+    take part only for people and animals (one missed detection of someone walking): a
+    lost parked car's gate has grown while it was hidden.
+  - Results: the backyard's six people went from 28–29 tracks to 6 (three seeds of
+    detector noise), with the street still at 0 ID switches. Tests:
+    `TestStandingStartRun`, `TestCrouchKeepsID`, `TestTinyJitterKeepsID` (each fails
+    with its fix off), `TestBackyard` (end to end).
+
 Known limit: an object fully hidden for longer than `max_lost` (someone walking behind a
 parked van) comes back with a new ID. Bridging that needs appearance re-identification,
-which is out of scope.
+which is out of scope. For people the scene softens it: a new person track that starts
+where a person was lost or ended moments ago **continues** them (see People).
 
 ## Scene: zones, points and events
 
@@ -416,6 +446,90 @@ radius in metres with calibration, else image heights:
 - published when the level changes by `step` (0.1) or crosses 0, at most at the frame
   rate.
 
+## People: heights, posture, children
+
+The guard use case (below) needs to tell a toddler from an adult, and a toddler walking
+from one crawling. Two sources, both optional:
+
+- **Heights** (`internal/geom/metrology.go`), from a calibrated camera with **vertical
+  references**: two or more vertical edges of known height standing on the ground (wall
+  corners, posts, door frames), as image bottom and top. Single-view metrology (Criminisi
+  et al.): the horizon comes from the ground homography, the vertical vanishing point
+  from the references, the scale from their heights. A person's height is measured up
+  the true vertical from their feet to the box's top row: a box's top-centre is straight
+  above its bottom-centre, while a person near the edge of a wide view leans with the
+  converging verticals (15–18 cm off at the edges of the synthetic backyard; 5 cm with
+  the vertical). Within ~3 m of the camera's foot, looking steeply down, boxes read
+  ~20 cm tall (the box's bottom is the nearest toes, its top the back of the head);
+  child decisions there lean on the pose. `calibrate` draws the references with what
+  they measure back and a 1.7 m pole on every ground mark.
+- **Pose** (`detector.pose`: a YOLOv8 pose HEF, e.g. `yolov8s_pose_h8.hef`): the 17
+  COCO keypoints of every person, merged into the detector's person boxes by IoU.
+
+`internal/person` reads, per frame, a **posture** (standing, crouching, sitting, lying:
+torso angle, knee angles, legs against torso, box shape; doubtful frames are unknown) and
+**evidence** of child or adult, accumulated per track as log-odds:
+
+| cue | when | child | adult |
+|---|---|---|---|
+| height | standing | < 1.3 m | > 1.5 m |
+| legs / torso | standing | ~1.1 (toddler), ~1.4 | ≥ 1.55 |
+| head / shoulders width | both ears seen | ~0.65 (toddler), ~0.53 | ~0.44 |
+| crawling | never measured standing | weak | |
+
+Once a track has stood for a while, its standing height is a ceiling: people don't
+shrink, so a much shorter "standing" frame is a crouch seen from the front and gives no
+evidence (without this, an adult kneeling at the pool read as a child standing). The
+class is decided after 5 frames with evidence, at 0.7 / 0.3; `child` is the probability.
+
+**Continuation.** When a person's track breaks (someone stands up and walks off in one
+frame, the detector misses them), the new track that starts within 1.5 m (or one box
+height, uncalibrated) of a person lost or ended in the last 5 s continues them: it takes
+their evidence and their guard alerts, and says `continues: <old id>`.
+
+## Guards: approaching a zone
+
+A zone with a `guard` raises **`zone.approach`** events as people near it, with a
+severity from how near they are and how fast they're coming:
+
+```yaml
+zones:
+  pool:
+    ground: [[0.6,4.6],[4.6,4.6],[4.6,12.8],[0.6,12.8]]   # metres (needs calibration)
+    labels: [person]
+    guard:
+      who: child            # child (default: children, and the undecided) or any
+      unknown_as_child: true
+      notice:   {within: 3m,   eta: 5s}
+      warning:  {within: 1.5m, eta: 2s}
+      critical: {within: 0m,   eta: 1s}
+      adult_nearby: 2m      # an adult this close lowers critical to warning
+      hold: 10s
+      lead: 1s
+```
+
+- A level is reached **within** a distance of the zone's edge (0: inside), or by **ETA**:
+  moving towards it fast enough to reach it in that time (the foot is projected `lead`
+  ahead). A child running at the pool is warned while still metres away.
+- Levels rise at once and fall after `hold`, so a child stepping back for a moment
+  doesn't silence the alarm. A person classified adult clears at once.
+- A tracked **adult nearby** lowers critical to warning (someone is there), with 0.5 m of
+  hysteresis. Adults the detector missed for a moment still count.
+- **Lost** people keep their level for what's left of the hold (`lost: true`): a child
+  who vanished at the edge isn't silently cleared.
+- `goculus/<cam>/guards/<zone>` (retained) is the zone's level: its most severe person,
+  `{zone, level, id, distance, eta, child, lost}`, `level: none` when calm.
+
+On the synthetic backyard: the toddler walking to the pool reaches critical at 0.5 m by
+ETA, a second before stepping onto the cover; with dad next to them it's a warning; the
+running child is critical 1.4 m out; the crawler is a warning as a child; mum crouching
+at the pool and dad never raise more than a notice (while undecided, for a frame or two).
+
+**Safety.** This is an aid, not a safety device: cameras miss, detectors miss small
+children, pools have blind spots, and a network or power cut ends it silently. Node‑RED
+should alarm on `goculus/<cam>/status` not detecting and on `goculus/status` offline,
+and nothing replaces supervision and a pool fence.
+
 ### Events and state
 
 One event model, fanned out to every transport (MQTT, WebSocket, logs):
@@ -429,17 +543,20 @@ One event model, fanned out to every transport (MQTT, WebSocket, logs):
 | `zone.enter` | an object enters a zone | zone, id, label, x, y |
 | `zone.leave` | it leaves | zone, id, label, dwell |
 | `zone.stationary` | an object stood still in the zone for `stationary` | zone, id, label, arrived, still_for |
+| `zone.approach` | a person's alert level for a guarded zone changes | zone, id, level, distance, eta, adult_nearby, lost, child, class, posture, height |
 | `camera.status` | recording/detection state changes | recording, detecting, detail |
 
 Every event has `cam`, `type`, `ts` (the frame time, usable in `/api/clip`) and
-`occluded` when the position is estimated.
+`occluded` when the position is estimated. People's events carry `continues`, `child`,
+`class`, `posture` and `height` when known.
 
 State, always current:
 
 - per camera, **objects**: `[{id, label, score, x, y, gx, gy, vx, vy, speed, state,
   arrived, zones, occluded, since}]`, every frame while anything is in view;
 - per zone, **occupancy**: `{person: n, car: n, …}`;
-- per point, **level**: `{level, eta, id}`.
+- per point, **level**: `{level, eta, id}`;
+- per guarded zone, **guard**: `{zone, level, id, distance, eta, child, lost}`.
 
 ### MQTT
 
@@ -458,6 +575,7 @@ per-frame streams.
 | `goculus/<cam>/labels/<label>` | no | the objects of one label, each frame while any is in view, then `[]` once: `[{id, x, y, ground: {x, y}, speed, state, …}]` ("where are the cats", in metres with calibration) |
 | `goculus/<cam>/zones/<zone>` | yes | occupancy |
 | `goculus/<cam>/points/<point>` | yes | `{level, eta, id}`, on change |
+| `goculus/<cam>/guards/<zone>` | yes | `{zone, level, id, distance, eta, child, lost}`, on change |
 | `goculus/<cam>/status` | yes | `{detecting, detail}`: detecting is false while the detector is down or no frames came for 10 s (recording to come) |
 
 ### HTTP and WebSocket
@@ -493,6 +611,7 @@ record:
 detector:
   type: hailo
   model: /models/yolo26m.hef
+  pose: /models/yolov8s_pose_h8.hef   # optional: keypoints for people
   fps: 5
   decode: all            # or keyframes
   labels: [person, cat, dog]
@@ -529,7 +648,16 @@ cameras:
       - {image: [0.93, 0.96], ground: [6, 0]}
       - {image: [0.78, 0.42], ground: [6, 9]}
       - {image: [0.21, 0.43], ground: [0, 9]}
+    verticals:                   # for people's heights: vertical edges of known height
+      - {bottom: [0.25, 0.43], top: [0.24, 0.29], height: 2.4m}
+      - {bottom: [0.64, 0.38], top: [0.65, 0.27], height: 2.3m}
     motion: {still: 10s, still_speed: 0.15, move_speed: 0.4}   # m/s with ground
+    zones:
+      pool:                      # see Guards
+        ground: [[0.6,4.6],[4.6,4.6],[4.6,12.8],[0.6,12.8]]
+        labels: [person]
+        guard: {notice: {within: 3m, eta: 5s}, warning: {within: 1.5m, eta: 2s},
+                critical: {within: 0m, eta: 1s}, adult_nearby: 2m}
     points:                      # the four lights; level 0–1 follows people
       light_1: {at: [0.20, 0.80], radius: 3, lead: 1s, hold: 8s, labels: [person]}
       light_2: {at: [0.70, 0.80], radius: 3, lead: 1s, hold: 8s, labels: [person]}
@@ -612,6 +740,31 @@ detection at 5 fps. CPU is % of one core.
 Substreams smaller than 720p decode cheaper. Still to measure: the recorder (expected
 under 5 % of a core for 3 cameras, since it only copies) and clip encoding.
 
+## Synthetic scenes
+
+Cameras weren't there yet, and children can't be asked to run at a pool for a test.
+`internal/sim` renders a camera scene from a YAML description (`examples/synth`): a
+pinhole camera (with radial distortion), the ground as textured regions (tiles, lawn,
+the pool cover), walls with openings, posts, and people as articulated figures with
+adult, child and toddler proportions walking, running, crouching, sitting and crawling
+along timed paths. For each frame it knows the truth (positions, heights, postures,
+boxes, keypoints) and plays a **detector**: boxes and keypoints with YOLO-like noise,
+misses and scores. It also writes the **installer's config**: ground marks and verticals
+"measured" with tape and image-reading errors, zones and points.
+
+`go run ./tools/synth -scene examples/synth/backyard.yaml -out /tmp/by` writes
+`frame0.png` (for `calibrate`), `video.mp4`, `annotated.mp4` (what goculus concludes:
+tracks by class with heights and postures, guarded zones by level, approach events),
+`truth.jsonl`, `dets.jsonl` (for `trackreplay`) and `config.yaml`.
+`examples/synth/backyard.yaml` is modelled on the real backyard: a toddler walks to the
+pool alone and onto its cover, dad hurries over; a child runs at the pool and stops short;
+a toddler crawls across the lawn towards it; mum kneels to clean its edge; a child stands
+at the barbecue. `TestBackyard` plays it with three seeds and checks every story.
+
+What it doesn't model: lighting, motion blur, clothing, occlusion by things other than
+people, and a real detector's failures (a real one misses more small children). Real
+cameras get calibrated and checked on real footage; the synthetic scene is for logic.
+
 ## Testing
 
 - Unit tests: letterbox, decoders (in go-hailort), tracker scenarios (walk, gap,
@@ -619,8 +772,17 @@ under 5 % of a core for 3 cameras, since it only copies) and clip encoding.
   occlusion from below, walking behind a car, anchoring that ends), Hungarian, geometry
   (polygons, homography fit, degenerate marks), scene (parking with and without
   `arrived`, re-parking, short stops, zone inertia and leave, ground position and speed,
-  lights following one and two people with lead, ETA and hold), config parsing; to come:
-  clip range selection.
+  lights following one and two people with lead, ETA and hold, guards continuing broken
+  tracks), heights (metrology against the synthetic camera, with tape errors and lens
+  distortion; leaning people near the edges), people (adult, short adult, child,
+  toddler walking and crawling; an adult crouching for 30 s stays adult), config
+  parsing; to come: clip range selection.
+- **End to end on synthetic scenes:** `TestBackyard` (internal/sim) runs the backyard
+  through the simulated detector, the tracker and the scene, configured from the
+  installer's (noisy) config, with three seeds: toddler critical before the pool, never
+  critical with dad beside them, running child warned by ETA more than a metre out,
+  crawler warned as a child, mum cleaning the pool never above notice, child at the
+  barbecue warned, six tracks for six people.
 - Real-data check of the scene: on the 25-minute street recording, the cars parked at
   the start were `zone.stationary` without `arrived`; the one car that drove in and
   parked fired `zone.stationary … arrived` 30 s after stopping, and `object.moving` when
@@ -690,6 +852,12 @@ under 5 % of a core for 3 cameras, since it only copies) and clip encoding.
    the watchdog. pprof behind an environment variable.
 5. ~~Docker images and compose example~~ (2026‑12‑01); models script.
 6. Node‑RED nodes.
+7. ~~People and guards: heights (vertical references), pose keypoints (YOLOv8 pose on the
+   shared device), posture and child/adult per track, continuation, `zone.approach` and
+   guard states; tracker for people (foot gate, slack, floor, far matching); synthetic
+   scenes~~ (2026‑12‑01). Next: real cameras' calibration and footage; pose crops at
+   full resolution for people far away (a 0.85 m toddler 10 m out is ~25 px tall in a
+   640 input: keypoints get unreliable).
 
 ## Open questions
 

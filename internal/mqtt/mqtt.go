@@ -8,6 +8,7 @@
 //	<prefix>/<cam>/labels/<label>      one label's objects, every frame while any (QoS 0)
 //	<prefix>/<cam>/zones/<zone>        occupancy, on change (retained)
 //	<prefix>/<cam>/points/<point>      level, on change (retained)
+//	<prefix>/<cam>/guards/<zone>       a guarded zone's alert level, on change (retained)
 //
 // It only publishes while connected: nothing piles up while the broker is away. Every
 // retained state is kept and published again on each (re)connection, so subscribers
@@ -159,6 +160,9 @@ func (p *Publisher) Frame(cam string, out scene.Output) {
 	}
 	for _, pt := range out.Points {
 		p.publish(p.topic(c, "points", TopicName(pt.Point)), 1, true, pt)
+	}
+	for _, g := range out.Guards {
+		p.publish(p.topic(c, "guards", TopicName(g.Zone)), 1, true, g)
 	}
 
 	p.mu.Lock()

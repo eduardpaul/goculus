@@ -1,11 +1,14 @@
 package config
 
 import (
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"gopkg.in/yaml.v3"
 )
 
 const sample = `
@@ -69,6 +72,12 @@ func TestParseErrors(t *testing.T) {
 		"topic name":    "cameras: {a: {zones: {'x/y': {polygon: [[0,0],[1,0],[1,1]]}}}}",
 		"decode":        "detector: {decode: sometimes}",
 		"two passwords": "mqtt: {password: a, password_file: /run/secrets/x}",
+		"guard no person": "cameras: {a: {ground: [{image: [0.08, 0.95], ground: [0, 0]}, {image: [0.93, 0.96], ground: [6, 0]}, " +
+			"{image: [0.78, 0.42], ground: [6, 9]}, {image: [0.21, 0.43], ground: [0, 9]}], " +
+			"zones: {z: {ground: [[1,5],[3,5],[3,8]], labels: [dog], guard: {warning: {within: 1m}}}}}}",
+	}
+	for _, d := range []string{"1,5m", "5ft", "250mm", "2 metres", "m", "nan", "1.5.2m"} {
+		tests["distance "+d] = "cameras: {a: {zones: {z: {polygon: [[0,0],[1,0],[1,1]], guard: {warning: {within: '" + d + "'}}}}}}"
 	}
 	for name, y := range tests {
 		if _, err := Parse([]byte(y)); err == nil {
@@ -126,5 +135,15 @@ func TestMQTTSecret(t *testing.T) {
 	}
 	if _, err := (MQTT{PasswordFile: "/nonexistent"}).Secret(); err == nil {
 		t.Fatal("missing file accepted")
+	}
+}
+
+func TestMetres(t *testing.T) {
+	t.Parallel()
+	for in, want := range map[string]Metres{"3": 3, "2.5": 2.5, "'3m'": 3, "' 2.5 m '": 2.5, "'150cm'": 1.5, "0": 0, "'0.4m'": 0.4} {
+		var m Metres
+		if err := yaml.Unmarshal([]byte(in), &m); err != nil || math.Abs(float64(m-want)) > 1e-9 {
+			t.Errorf("%s: %v, %v; want %v", in, m, err, want)
+		}
 	}
 }

@@ -3,6 +3,7 @@ package dump
 import (
 	"bytes"
 	"errors"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -27,7 +28,7 @@ func TestRoundTrip(t *testing.T) {
 	if err := Read(&buf, func(f Frame) error { out = append(out, f); return nil }); err != nil {
 		t.Fatal(err)
 	}
-	if len(out) != 2 || out[0].Cam != "door" || len(out[0].Dets) != 1 || out[0].Dets[0] != in[0].Dets[0] || out[1].H != 480 {
+	if len(out) != 2 || out[0].Cam != "door" || len(out[0].Dets) != 1 || !reflect.DeepEqual(out[0].Dets[0], in[0].Dets[0]) || out[1].H != 480 {
 		t.Fatalf("got %+v", out)
 	}
 }

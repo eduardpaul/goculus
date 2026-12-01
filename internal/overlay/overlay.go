@@ -37,6 +37,7 @@ var (
 	Cyan    = color.RGBA{0, 220, 255, 255}
 	Magenta = color.RGBA{255, 60, 220, 255}
 	Green   = color.RGBA{60, 255, 60, 255}
+	Orange  = color.RGBA{255, 150, 30, 255}
 )
 
 func (c *Canvas) px(p geom.Point) (float64, float64) { return p.X * c.w, p.Y * c.h }

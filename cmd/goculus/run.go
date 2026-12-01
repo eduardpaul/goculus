@@ -63,7 +63,7 @@ func runCmd(ctx context.Context, args []string, stderr io.Writer) error {
 		cams = append(cams, pipeline.Camera{Name: name, URL: cfg.StreamURL(cmp.Or(c.Detect, name)), Scene: &sc})
 	}
 	dc := detect.Config{Type: cmp.Or(cfg.Detector.Type, "hailo"), Model: cfg.Detector.Model,
-		Batch: cmp.Or(cfg.Detector.Batch, len(cams))}
+		Pose: cfg.Detector.Pose, Batch: cmp.Or(cfg.Detector.Batch, len(cams))}
 
 	var pub *mqtt.Publisher
 	if cfg.MQTT.URL != "" {
@@ -123,7 +123,7 @@ func newLogger(w io.Writer, level, format string) (*slog.Logger, error) {
 	}
 }
 
-// logOutput logs events at info, zone and point changes at debug.
+// logOutput logs events at info, zone, point and guard changes at debug.
 func logOutput(lg *slog.Logger, cam string, out scene.Output) {
 	for _, e := range out.Events {
 		lg.Info(e.String(), "cam", cam)
@@ -133,6 +133,9 @@ func logOutput(lg *slog.Logger, cam string, out scene.Output) {
 	}
 	for _, p := range out.Points {
 		lg.Debug(p.String(), "cam", cam)
+	}
+	for _, g := range out.Guards {
+		lg.Debug(g.String(), "cam", cam)
 	}
 }
 
