@@ -8,7 +8,7 @@ go2rtc: rtsp://127.0.0.1:8554
 mqtt:
   url: tcp://127.0.0.1:1883
   user: ""
-  password: ""
+  password: ""                   # or password_file: /run/secrets/mqtt_password
   prefix: goculus
 
 detector:

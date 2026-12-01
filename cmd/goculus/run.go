@@ -67,7 +67,11 @@ func runCmd(ctx context.Context, args []string, stderr io.Writer) error {
 
 	var pub *mqtt.Publisher
 	if cfg.MQTT.URL != "" {
-		if pub, err = mqtt.Connect(mqtt.Config{URL: cfg.MQTT.URL, User: cfg.MQTT.User, Password: cfg.MQTT.Password,
+		password, err := cfg.MQTT.Secret()
+		if err != nil {
+			return err
+		}
+		if pub, err = mqtt.Connect(mqtt.Config{URL: cfg.MQTT.URL, User: cfg.MQTT.User, Password: password,
 			Prefix: cfg.MQTT.Prefix, Logger: lg}); err != nil {
 			return err
 		}

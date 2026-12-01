@@ -1,6 +1,8 @@
 package config
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -66,6 +68,7 @@ func TestParseErrors(t *testing.T) {
 		"negative gate": "track: {gate: -1}",
 		"topic name":    "cameras: {a: {zones: {'x/y': {polygon: [[0,0],[1,0],[1,1]]}}}}",
 		"decode":        "detector: {decode: sometimes}",
+		"two passwords": "mqtt: {password: a, password_file: /run/secrets/x}",
 	}
 	for name, y := range tests {
 		if _, err := Parse([]byte(y)); err == nil {
@@ -106,5 +109,22 @@ func TestExampleConfig(t *testing.T) {
 	}
 	if len(f.Cameras) != 2 || len(f.Cameras["backyard"].Points) != 4 {
 		t.Fatalf("example: %+v", f.Cameras)
+	}
+}
+
+func TestMQTTSecret(t *testing.T) {
+	t.Parallel()
+	p := filepath.Join(t.TempDir(), "mqtt_password")
+	if err := os.WriteFile(p, []byte("s3cret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := (MQTT{PasswordFile: p}).Secret(); err != nil || got != "s3cret" {
+		t.Fatalf("file: %q %v", got, err)
+	}
+	if got, _ := (MQTT{Password: "inline"}).Secret(); got != "inline" {
+		t.Fatal(got)
+	}
+	if _, err := (MQTT{PasswordFile: "/nonexistent"}).Secret(); err == nil {
+		t.Fatal("missing file accepted")
 	}
 }

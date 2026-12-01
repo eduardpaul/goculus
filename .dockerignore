@@ -1,0 +1,12 @@
+.git
+.claude
+.github
+/goculus
+/trackreplay
+*.hef
+models/
+rec/
+*.jsonl
+hailort.log
+go.work
+go.work.sum

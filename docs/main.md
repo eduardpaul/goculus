@@ -542,16 +542,63 @@ and exits.
 
 ## Deployment
 
-- Docker, host network (to reach go2rtc's local RTSP), running as a non-root user.
-- **Hailo:** the host has the driver (`hailort-pcie-driver`, DKMS); the container gets
-  `/dev/hailo0` and **the same `hailort` version** as the host. The image is built
-  with `--build-arg HAILORT_VERSION=$(dpkg-query -W -f='${Version}' hailort)`. After a
-  host `apt upgrade` that moves HailoRT, the detector refuses to start with a message
-  naming both versions; rebuild the image.
-- Models are downloaded by `scripts/models.sh` (Hailo Model Zoo URLs for hailo8 and
-  hailo8l), not shipped.
-- Disk: recordings on a local SSD. At 3 cameras × 2–3 Mbps that's about 30–50 GB for
-  12 h, and roughly 45 TB written per year. Check the drive's TBW.
+Docker, built on the Raspberry Pi that runs it (`Dockerfile`):
+
+```
+docker buildx build --build-context go-hailort=../go-hailort \
+  --build-context rpi-keyring=/usr/share/keyrings \
+  --build-arg HAILORT_VERSION=$(dpkg-query -W -f='${Version}' hailort) \
+  --target goculus-hailo -t goculus:hailo .
+```
+
+- **Targets:** `goculus-hailo` (Hailo detector, arm64), `goculus` (no native detectors),
+  `test` (`docker run` it to run both modules' tests, without `-race`).
+- **go-hailort** comes as a named build context until it is published.
+- **HailoRT** comes from Raspberry Pi's archive (`hailort=$HAILORT_VERSION`), trusted with
+  the **host's keyring** (`rpi-keyring` context). The key published at
+  archive.raspberrypi.com has a SHA-1 self-signature, which Debian trixie's apt rejects
+  since February 2026; the host's `raspberrypi-archive-keyring` package carries a newer
+  one.
+- **Versions:** the container's libhailort must equal the host's `hailo_pci` driver.
+  goculus checks at startup; after a host `apt upgrade` that moves HailoRT it keeps
+  retrying the detector, logs the mismatch naming both versions, and reports the cameras
+  as not detecting. Change `HAILORT_VERSION` and rebuild.
+- **Runtime:** Debian trixie slim with ffmpeg and libhailort (about 570 MB, mostly
+  ffmpeg's libraries), uid 1000, `HOME` and `HAILORT_LOGGER_PATH` in `/tmp` (HailoRT keeps
+  a cache in `$HOME/.hailo` and writes `hailort.log`).
+- **Compose:** host network (go2rtc's RTSP and the broker on 127.0.0.1), `/dev/hailo0`,
+  the config and models read-only, the MQTT password as a secret
+  (`mqtt.password_file: /run/secrets/mqtt_password`):
+
+  ```yaml
+  goculus:
+    build:
+      context: /path/to/goculus
+      additional_contexts:
+        go-hailort: /path/to/go-hailort
+        rpi-keyring: /usr/share/keyrings
+      target: goculus-hailo
+      args: {HAILORT_VERSION: "4.23.0"}
+    image: goculus:hailo
+    restart: unless-stopped
+    network_mode: host
+    user: "1000:1000"
+    devices: [/dev/hailo0:/dev/hailo0]
+    volumes:
+      - ./goculus/config.yaml:/config/config.yaml:ro
+      - ./goculus/models:/models:ro
+    secrets: [mqtt_password]
+  ```
+
+- **Only one process can open a Hailo device:** stop the container before `bench` or
+  the device tests.
+- Models are downloaded (Hailo Model Zoo, or Raspberry Pi's `hailo-models`), not shipped;
+  `scripts/models.sh` is to come.
+- Disk (with the recorder): recordings on a local SSD. At 3 cameras × 2–3 Mbps that's
+  about 30–50 GB for 12 h, and roughly 45 TB written per year. Check the drive's TBW.
+- Running on the author's Pi (2026‑12‑01): one camera at 5 fps with `yolo26m`, about
+  12.5 % of one core for the container (goculus and its ffmpeg); restarts publish
+  `offline` then `online`.
 
 ## Resource budget
 
@@ -646,7 +693,7 @@ under 5 % of a core for 3 cameras, since it only copies) and clip encoding.
    Metrics on the HTTP plane (Prometheus `/metrics`): detector duration, frame age,
    frames and dropped frames per camera, ffmpeg restarts per camera, segment age for
    the watchdog. pprof behind an environment variable.
-5. Docker images and compose example; models script.
+5. ~~Docker images and compose example~~ (2026‑12‑01); models script.
 6. Node‑RED nodes.
 
 ## Open questions

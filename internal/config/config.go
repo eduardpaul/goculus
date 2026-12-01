@@ -35,7 +35,21 @@ type MQTT struct {
 	URL      string `yaml:"url"`
 	User     string `yaml:"user"`
 	Password string `yaml:"password"`
-	Prefix   string `yaml:"prefix"`
+	// PasswordFile holds the password instead (a Docker secret: /run/secrets/…).
+	PasswordFile string `yaml:"password_file"`
+	Prefix       string `yaml:"prefix"`
+}
+
+// Secret is the MQTT password: Password, or the content of PasswordFile (trimmed).
+func (m MQTT) Secret() (string, error) {
+	if m.PasswordFile == "" {
+		return m.Password, nil
+	}
+	b, err := os.ReadFile(m.PasswordFile)
+	if err != nil {
+		return "", fmt.Errorf("config: mqtt password_file: %w", err)
+	}
+	return strings.TrimSpace(string(b)), nil
 }
 
 // HTTP is the API listener.
@@ -168,6 +182,9 @@ func Parse(b []byte) (*File, error) {
 		if _, err := scene.New(c.Scene(name, 0)); err != nil {
 			errs = append(errs, fmt.Errorf("camera %s: %w", name, err))
 		}
+	}
+	if f.MQTT.Password != "" && f.MQTT.PasswordFile != "" {
+		errs = append(errs, errors.New("mqtt: password and password_file are exclusive"))
 	}
 	if f.Detector.Decode != "" && f.Detector.Decode != "all" && f.Detector.Decode != "keyframes" {
 		errs = append(errs, fmt.Errorf("detector: decode %q, want all or keyframes", f.Detector.Decode))
