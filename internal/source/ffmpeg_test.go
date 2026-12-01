@@ -102,7 +102,8 @@ exit 1
 }
 
 func TestRunOnceReadsFramesAndReportsFFmpegError(t *testing.T) {
-	t.Parallel()
+	// Not parallel: it writes an executable script, and a parallel test forking while it
+	// is open for writing makes running it fail with "text file busy" (ETXTBSY).
 	const size = 8
 	bin := fakeFFmpeg(t, size, 3, "  Stream #0:0: Video: h264 (Main), yuv420p, 1280x720, 20 fps")
 	s := New(Config{Name: "test", URL: "/dev/null", Size: size, FFmpeg: bin})
@@ -124,7 +125,8 @@ func TestRunOnceReadsFramesAndReportsFFmpegError(t *testing.T) {
 }
 
 func TestRunOnceGivesUpWithoutSize(t *testing.T) {
-	t.Parallel()
+	// Not parallel: it writes an executable script, and a parallel test forking while it
+	// is open for writing makes running it fail with "text file busy" (ETXTBSY).
 	const size = 8
 	bin := fakeFFmpeg(t, size, 50, "no stream line here")
 	s := New(Config{Name: "test", URL: "/dev/null", Size: size, FFmpeg: bin})
@@ -135,7 +137,8 @@ func TestRunOnceGivesUpWithoutSize(t *testing.T) {
 }
 
 func TestRunStopsWithContext(t *testing.T) {
-	t.Parallel()
+	// Not parallel: it writes an executable script, and a parallel test forking while it
+	// is open for writing makes running it fail with "text file busy" (ETXTBSY).
 	bin := fakeFFmpeg(t, 8, 1, "x")
 	s := New(Config{Name: "test", URL: "/dev/null", Size: 8, FFmpeg: bin})
 	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
@@ -153,7 +156,8 @@ func TestRunStopsWithContext(t *testing.T) {
 }
 
 func TestSnapshot(t *testing.T) {
-	t.Parallel()
+	// Not parallel: it writes an executable script, and a parallel test forking while it
+	// is open for writing makes running it fail with "text file busy" (ETXTBSY).
 	dir := t.TempDir()
 	img := image.NewRGBA(image.Rect(0, 0, 32, 18))
 	f, err := os.Create(filepath.Join(dir, "frame.png"))
