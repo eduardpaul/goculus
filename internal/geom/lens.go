@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 )
 
 // Lens is a wide lens's radial distortion. A point at distance r from the image centre
@@ -134,6 +135,7 @@ func (l *Lens) Distort(p Point) Point {
 type LensFit struct {
 	Before, After float64
 	Lines         int
+	Dropped       int // points left out: off their line's edge (a snap onto the wrong edge)
 }
 
 // FitLens finds the lens that makes lines straight that are straight in the world (fence
@@ -155,6 +157,45 @@ func FitLens(lines [][]Point, aspect float64, img, gnd []Point) (*Lens, LensFit,
 		return nil, fit, fmt.Errorf("geom: the lens needs 2 or more lines of 3 or more points (%d given)", len(use))
 	}
 	fit.Lines = len(use)
+	l, err := fitLines(use, aspect, img, gnd)
+	if err != nil {
+		return nil, fit, err
+	}
+	// Points far off their straightened line (3 times the median, and over 1.5 px of a
+	// 720 px picture) are a click or a snap off the edge: leave them out and fit again.
+	var all []float64
+	for _, ln := range use {
+		all = append(all, lineResiduals(ln, l, aspect)...)
+	}
+	slices.Sort(all)
+	limit := max(3*all[len(all)/2], 1.5/720)
+	kept := make([][]Point, 0, len(use))
+	for _, ln := range use {
+		res := lineResiduals(ln, l, aspect)
+		var k []Point
+		for i, p := range ln {
+			if res[i] <= limit {
+				k = append(k, p)
+			}
+		}
+		fit.Dropped += len(ln) - len(k)
+		if len(k) >= 3 {
+			kept = append(kept, k)
+		}
+	}
+	if fit.Dropped > 0 && len(kept) >= 2 {
+		if l2, err := fitLines(kept, aspect, img, gnd); err == nil {
+			l, use = l2, kept
+		}
+	} else {
+		fit.Dropped = 0
+	}
+	fit.Before, fit.After = straightness(use, nil, aspect), straightness(use, l, aspect)
+	return l, fit, nil
+}
+
+// fitLines is one fit of the lens to lines of 3 or more points.
+func fitLines(use [][]Point, aspect float64, img, gnd []Point) (*Lens, error) {
 	// The model must hold for every clicked point.
 	var reach float64
 	for _, ln := range use {
@@ -195,12 +236,7 @@ func FitLens(lines [][]Point, aspect float64, img, gnd []Point) (*Lens, LensFit,
 			bk1, bk2 = k1, k2
 		}
 	}
-	l, err := NewLens(bk1, bk2, aspect)
-	if err != nil {
-		return nil, fit, err
-	}
-	fit.Before, fit.After = straightness(use, nil, aspect), straightness(use, l, aspect)
-	return l, fit, nil
+	return NewLens(bk1, bk2, aspect)
 }
 
 // k2Gain: K2 is used when it brings the lines' squared error below this fraction of K1
@@ -253,11 +289,22 @@ func span2(pts []Point) float64 {
 // a stronger correction would always look straighter: it stretches the edges, lines
 // included.
 func lineError(ln []Point, l *Lens, asp float64) float64 {
+	u, mx, my, nx, ny := straightLine(ln, l, asp)
+	var sum float64
+	for i, p := range u {
+		d := (p.X-mx)*nx + (p.Y-my)*ny
+		sum += d * d / magnification(l, ln[i], p, asp)
+	}
+	return sum
+}
+
+// straightLine undistorts a line's points (centred, x scaled by the aspect) and fits a
+// straight line to them: its centroid and unit normal.
+func straightLine(ln []Point, l *Lens, asp float64) (u []Point, mx, my, nx, ny float64) {
 	if asp <= 0 {
 		asp = 1
 	}
-	u := make([]Point, len(ln))
-	var mx, my float64
+	u = make([]Point, len(ln))
 	for i, p := range ln {
 		q := l.Undistort(p)
 		u[i] = Point{X: (q.X - 0.5) * asp, Y: q.Y - 0.5}
@@ -273,15 +320,20 @@ func lineError(ln []Point, l *Lens, asp float64) float64 {
 		sxy += dx * dy
 		syy += dy * dy
 	}
-	// The normal of the best line: the eigenvector of the smaller eigenvalue.
-	theta := 0.5 * math.Atan2(2*sxy, sxx-syy) // direction of the line
-	nx, ny := -math.Sin(theta), math.Cos(theta)
-	var sum float64
+	theta := 0.5 * math.Atan2(2*sxy, sxx-syy) // the line's direction
+	return u, mx, my, -math.Sin(theta), math.Cos(theta)
+}
+
+// lineResiduals is each point's distance from its line's best straight line, after
+// undistortion, in the camera's image heights (as lineError).
+func lineResiduals(ln []Point, l *Lens, asp float64) []float64 {
+	u, mx, my, nx, ny := straightLine(ln, l, asp)
+	out := make([]float64, len(ln))
 	for i, p := range u {
 		d := (p.X-mx)*nx + (p.Y-my)*ny
-		sum += d * d / magnification(l, ln[i], p, asp)
+		out[i] = math.Abs(d) / math.Sqrt(magnification(l, ln[i], p, asp))
 	}
-	return sum
+	return out
 }
 
 // magnification is how much undistortion scales distances at a point (geometric mean of

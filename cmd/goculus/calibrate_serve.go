@@ -24,6 +24,8 @@ import (
 	"time"
 
 	"github.com/eduardpaul/goculus/internal/config"
+	"github.com/eduardpaul/goculus/internal/edge"
+	"github.com/eduardpaul/goculus/internal/geom"
 	"github.com/eduardpaul/goculus/internal/source"
 )
 
@@ -56,6 +58,7 @@ type calibServer struct {
 
 	mu   sync.Mutex
 	img  image.Image
+	gray *edge.Gray // for snapping lines to edges
 	jpeg []byte
 }
 
@@ -87,6 +90,7 @@ func serveCalibration(ctx context.Context, addr string, s *calibServer, stdout i
 		writeJSON(w, map[string]any{"camera": s.name, "calibration": fromConfig(s.cam)})
 	})
 	mux.HandleFunc("POST /api/preview", s.preview)
+	mux.HandleFunc("POST /api/snap", s.snap)
 
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
@@ -126,8 +130,9 @@ func (s *calibServer) snapshot(ctx context.Context) error {
 	if err := jpeg.Encode(&b, img, &jpeg.Options{Quality: 92}); err != nil {
 		return err
 	}
+	g := edge.NewGray(img)
 	s.mu.Lock()
-	s.img, s.jpeg = img, b.Bytes()
+	s.img, s.gray, s.jpeg = img, g, b.Bytes()
 	s.mu.Unlock()
 	return nil
 }
@@ -159,6 +164,29 @@ func (s *calibServer) preview(w http.ResponseWriter, r *http.Request) {
 	}
 	out["report"] = rep.String()
 	writeJSON(w, out)
+}
+
+// snap finds the edge a few clicks follow (see edge.Snap).
+func (s *calibServer) snap(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Clicks [][2]float64 `json:"clicks"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&req); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	clicks := make([]geom.Point, len(req.Clicks))
+	for i, c := range req.Clicks {
+		clicks[i] = geom.Point{X: c[0], Y: c[1]}
+	}
+	s.mu.Lock()
+	g := s.gray
+	s.mu.Unlock()
+	pts := [][2]float64{}
+	for _, p := range edge.Snap(g, clicks) {
+		pts = append(pts, [2]float64{math.Round(p.X*1e5) / 1e5, math.Round(p.Y*1e5) / 1e5})
+	}
+	writeJSON(w, map[string]any{"points": pts})
 }
 
 func writeJSON(w http.ResponseWriter, v any) {

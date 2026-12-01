@@ -73,8 +73,9 @@
     (2 or more: fence posts, corners, door frames).</div>
   <div id="verts"></div>
   <h2>Straight lines <span class="muted" id="nlines"></span></h2>
-  <div class="muted">Edges straight in the world (fence tops, pool edges, tile joints): ~15 points along each,
-    4 or more lines, spread over the picture. Zoom in (wheel) to click exactly on the edge.</div>
+  <div class="muted">Edges straight in the world (fence tops, pool edges, tile joints), 4 or more spread over
+    the picture: click 3 points along each (start, middle, end; one more where it bends a lot). The dots snap
+    onto the edge; drag a click (white ring) if they leave it.</div>
   <div id="lines"></div>
   <h2>Result</h2>
   <pre id="report" class="muted">Preview draws the calibration on the picture (green grid on the ground, poles 1.7 m tall, lines straightened) and checks it.</pre>
@@ -88,8 +89,8 @@ const $ = s => document.querySelector(s);
 const view = $("#view"), ctx = view.getContext("2d"), loupe = $("#loupe"), lctx = loupe.getContext("2d");
 const snapshot = new Image(), previewImg = new Image();
 let cam = "camera", W = 1, H = 1;
-let data = { ground: [], verticals: [], lines: [] };
-let mode = "mark", currentLine = null, pendingBottom = null, showPreview = false, hasPreview = false;
+let data = { ground: [], verticals: [], lines: [], lineClicks: [] };
+let mode = "mark", currentLine = null /* index into data.lines */, pendingBottom = null, showPreview = false, hasPreview = false;
 let scale = 1, ox = 0, oy = 0, mouse = null, drag = null, history = [];
 const store = () => localStorage.setItem("goculus-calib-" + cam, JSON.stringify(data));
 
@@ -111,6 +112,11 @@ function dot(p, color, r = 4) {
   ctx.beginPath(); ctx.arc(x, y, r * devicePixelRatio, 0, 7); ctx.fillStyle = color; ctx.fill();
   ctx.lineWidth = devicePixelRatio; ctx.strokeStyle = "#000"; ctx.stroke();
 }
+function ring(p) {
+  const [x, y] = toScr(...px(p));
+  ctx.beginPath(); ctx.arc(x, y, 6 * devicePixelRatio, 0, 7); ctx.lineWidth = 2 * devicePixelRatio;
+  ctx.strokeStyle = "#fff"; ctx.stroke(); ctx.lineWidth = devicePixelRatio; ctx.strokeStyle = css("--lens"); ctx.stroke();
+}
 function label(p, text, color) {
   const [x, y] = toScr(...px(p));
   ctx.font = `${12 * devicePixelRatio}px system-ui`; const w = ctx.measureText(text).width;
@@ -129,8 +135,10 @@ function draw() {
   if (!(showPreview && hasPreview)) {
     data.lines.forEach((ln, i) => {
       for (let k = 1; k < ln.length; k++) seg(ln[k - 1], ln[k], css("--lens"), 1);
-      ln.forEach(p => dot(p, css("--lens"), 3));
-      if (ln.length) label(ln[0], "L" + (i + 1), css("--lens"));
+      ln.forEach(p => dot(p, css("--lens"), 2.5));
+      (data.lineClicks[i] || []).forEach(p => ring(p));
+      const first = ln[0] || (data.lineClicks[i] || [])[0];
+      if (first) label(first, "L" + (i + 1), css("--lens"));
     });
     data.verticals.forEach((v, i) => { seg(v.bottom, v.top, css("--vert"), 3); dot(v.bottom, css("--vert")); dot(v.top, css("--vert"), 3);
       label(v.top, `V${i + 1} ${v.height} m`, css("--vert")); });
@@ -167,10 +175,12 @@ function lists() {
     $("#verts").append(d);
   });
   $("#lines").innerHTML = ""; data.lines.forEach((ln, i) => {
-    const d = row("L" + (i + 1), () => { data.lines.splice(i, 1); if (currentLine === ln) currentLine = null; changed(); });
-    const s = document.createElement("span"); s.className = ln.length < 10 ? "err" : "muted";
-    s.textContent = `${ln.length} points` + (ln === currentLine ? " (adding)" : ""); d.insertBefore(s, d.lastChild);
-    if (ln === currentLine) d.classList.add("sel");
+    const d = row("L" + (i + 1), () => { removeLine(i); changed(); });
+    const s = document.createElement("span"); const cl = data.lineClicks[i];
+    s.className = ln.length < 8 ? "err" : "muted";
+    s.textContent = (cl ? `${cl.length} clicks → ` : "") + `${ln.length} points` + (i === currentLine ? " (adding)" : "");
+    d.insertBefore(s, d.lastChild);
+    if (i === currentLine) d.classList.add("sel");
     $("#lines").append(d);
   });
 }
@@ -191,7 +201,7 @@ function changed(relist = true) { store(); if (relist) lists(); draw(); }
 const hints = {
   mark: "Click a ground mark, then type its position in metres.",
   vertical: "Click the foot of something of known height, then its top.",
-  line: "Click ~15 points along one straight edge; Enter (or End line) for the next line.",
+  line: "Click 3 points along a straight edge (start, middle, end); the dots snap to it. Enter: next line.",
   delete: "Click a point to delete it.",
 };
 function setMode(m) {
@@ -208,7 +218,10 @@ function nearest(p, maxPx = 10) {
   data.ground.forEach((g, i) => consider(g.image, () => data.ground.splice(i, 1), q => g.image = q));
   data.verticals.forEach((v, i) => { consider(v.bottom, () => data.verticals.splice(i, 1), q => v.bottom = q);
     consider(v.top, () => data.verticals.splice(i, 1), q => v.top = q); });
-  data.lines.forEach((ln, i) => ln.forEach((q, k) => consider(q, () => { ln.splice(k, 1); if (!ln.length) data.lines.splice(i, 1); }, r => ln[k] = r)));
+  data.lines.forEach((ln, i) => ln.forEach((q, k) => consider(q, () => { ln.splice(k, 1); if (!ln.length && !(data.lineClicks[i] || []).length) removeLine(i); }, null)));
+  data.lineClicks.forEach((cl, i) => (cl || []).forEach((q, k) => consider(q,
+    () => { cl.splice(k, 1); if (!cl.length) removeLine(i); else resnap(i); },
+    r => { cl[k] = r; resnapSoon(i); })));
   return best;
 }
 function click(p) {
@@ -227,12 +240,33 @@ function click(p) {
     if (!(h > 0)) { draw(); return; }
     data.verticals.push({ bottom, top: p, height: h }); history.push(() => data.verticals.pop());
   } else if (mode === "line") {
-    if (!currentLine) { currentLine = []; data.lines.push(currentLine); }
-    const ln = currentLine; ln.push(p); history.push(() => { ln.pop(); if (!ln.length) { data.lines.splice(data.lines.indexOf(ln), 1); if (currentLine === ln) currentLine = null; } });
+    if (currentLine === null) { data.lines.push([]); data.lineClicks.push([]); currentLine = data.lines.length - 1; }
+    const i = currentLine, cl = data.lineClicks[i]; cl.push(p);
+    history.push(() => { cl.pop(); if (!cl.length) removeLine(data.lineClicks.indexOf(cl)); else resnap(data.lineClicks.indexOf(cl)); });
+    resnap(i);
   }
   changed();
 }
 function endLine() { currentLine = null; lists(); draw(); }
+function removeLine(i) {
+  if (i < 0) return;
+  data.lines.splice(i, 1); data.lineClicks.splice(i, 1);
+  if (currentLine === i) currentLine = null; else if (currentLine !== null && currentLine > i) currentLine--;
+}
+// resnap asks the server for the edge the line's clicks follow; without an edge (low
+// contrast), the clicks themselves are the line.
+async function resnap(i) {
+  const cl = data.lineClicks[i]; if (!cl) return;
+  if (cl.length < 2) { data.lines[i] = cl.slice(); changed(); return; }
+  const r = await fetch("api/snap", { method: "POST", body: JSON.stringify({ clicks: cl }) });
+  const pts = (await r.json()).points || [];
+  if (data.lineClicks[i] !== cl) return; // changed meanwhile
+  data.lines[i] = pts.length >= 3 ? pts : cl.slice();
+  $("#hint").textContent = pts.length >= 3 ? `L${i + 1}: ${pts.length} points on the edge` : `L${i + 1}: no clear edge there, your clicks are used as they are`;
+  changed();
+}
+let snapTimer = null;
+function resnapSoon(i) { clearTimeout(snapTimer); snapTimer = setTimeout(() => resnap(i), 150); }
 $("#endline").onclick = endLine;
 $("#undo").onclick = () => { const u = history.pop(); if (u) { u(); changed(); } };
 
@@ -242,7 +276,7 @@ view.addEventListener("mousedown", e => {
   const p = toImg(e.offsetX, e.offsetY);
   if (e.button !== 0 || e.shiftKey) { drag = { pan: true, x: e.offsetX, y: e.offsetY }; return; }
   const n = mode !== "delete" ? nearest(norm(p), 6) : null;
-  drag = { x: e.offsetX, y: e.offsetY, moved: false, point: n };
+  drag = { x: e.offsetX, y: e.offsetY, moved: false, point: n && n.move ? n : null };
 });
 view.addEventListener("mousemove", e => {
   mouse = toImg(e.offsetX, e.offsetY);
@@ -278,7 +312,8 @@ document.addEventListener("keydown", e => {
 // --- server ---
 $("#preview").onclick = async () => {
   $("#report").textContent = "…"; $("#report").className = "muted";
-  const r = await fetch("api/preview", { method: "POST", body: JSON.stringify(data) });
+  const body = { ground: data.ground, verticals: data.verticals, lines: data.lines.filter(l => l.length >= 3) };
+  const r = await fetch("api/preview", { method: "POST", body: JSON.stringify(body) });
   const j = await r.json();
   $("#yaml").value = j.yaml || "";
   $("#report").textContent = (j.error ? "Error: " + j.error + "\n\n" : "") + (j.report || "");
@@ -296,6 +331,7 @@ async function loadConfig(force) {
   const saved = localStorage.getItem("goculus-calib-" + cam);
   data = !force && saved ? JSON.parse(saved) : j.calibration;
   data.ground ||= []; data.verticals ||= []; data.lines ||= [];
+  data.lineClicks ||= []; while (data.lineClicks.length < data.lines.length) data.lineClicks.push(null);
   history = []; currentLine = null; changed();
 }
 $("#reload").onclick = () => { if (confirm("Replace the clicks with what the config has?")) loadConfig(true); };

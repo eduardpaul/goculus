@@ -400,7 +400,16 @@ Two uses shaped it:
   serves a page (embedded, no build) with the camera's picture: click ground marks (and
   type their metres), things of known height (foot, top, height), and straight lines;
   zoom with the wheel, a loupe shows the pixels under the cursor, points can be dragged,
-  undone and deleted; clicks are kept in the browser. **Preview** draws the result with
+  undone and deleted; clicks are kept in the browser. **Lines take 3 clicks** (start,
+  middle, end; one more where an edge bends a lot): the clicks guide a smooth curve, and
+  `internal/edge` finds the edge across it (the strongest brightness step of the edge's
+  polarity within 5 px, kept only where it continues its neighbours, so a tile joint or
+  a parallel kerb nearby doesn't capture it; sub-pixel), a point every 8 px; dragging a
+  click re-snaps; where no edge is found the clicks are the line. On the synthetic
+  backyard, 3 clicks 2 px off per line snap within 0.6 px of the true edges and find a
+  mild lens as exactly as 15 careful clicks (K1 −0.213 for −0.215); a strong lens takes
+  5 clicks per line (−0.648 for −0.645). The lens fit leaves out points far off their
+  straightened line (a snap onto the wrong edge) and fits again; calibrate reports them. **Preview** draws the result with
   the same code as calibrate's image (grid, poles, straightened lines, the report) and
   gives the YAML to paste under `cameras.<cam>`. In the container:
   `docker exec goculus goculus calibrate -serve :8099 -config /config/config.yaml -cam
@@ -829,7 +838,10 @@ cameras get calibrated and checked on real footage; the synthetic scene is for l
 - **Lens** (internal/geom, internal/sim): fitted from clicked lines on mild, medium and
   strong synthetic lenses (positions within 7.5 cm worst, the floor the noisy marks
   allow); through config and scene, a strong lens's ground error goes from 18/51 cm to
-  2/4 cm (typical/worst; the test fails without the lens lines). The calibration page is
+  2/4 cm (typical/worst; the test fails without the lens lines); stray points (part of a
+  line 6 px off) are left out of the fit. Snapping (internal/edge) on the synthetic
+  picture: 3 rough clicks per line within 0.6 px of the edges, the lens within 1 %. The
+  calibration page is
   driven in headless Chromium during development (clicks in every mode, prompts, undo,
   delete, zoom, preview); `calibrate`'s YAML round-trips through the config parser.
 - **End to end on synthetic scenes:** `TestBackyard` (internal/sim) runs the backyard

@@ -353,6 +353,9 @@ func reportLens(w io.Writer, lens *geom.Lens, fit geom.LensFit, height int) {
 	case fit.Lines > 0:
 		fmt.Fprintf(w, "  lens: k1 %.3f k2 %.3f from %d lines: %.1f px off straight → %.1f px\n",
 			lens.K1, lens.K2, fit.Lines, float64(height)*fit.Before, float64(height)*fit.After)
+		if fit.Dropped > 0 {
+			fmt.Fprintf(w, "  %d points were off their line's edge and left out (a click or a snap on another edge?)\n", fit.Dropped)
+		}
 		if float64(height)*fit.After > 2 {
 			fmt.Fprintln(w, "  the lines are still more than 2 px off: check the clicks (all points on the same straight edge?)")
 		}

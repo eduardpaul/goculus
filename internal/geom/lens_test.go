@@ -150,3 +150,22 @@ func TestFitLens(t *testing.T) {
 		t.Fatal("one line accepted")
 	}
 }
+
+// Part of a line snapped onto a neighbouring edge (6 px off) is left out of the fit.
+func TestFitLensDropsStrayPoints(t *testing.T) {
+	t.Parallel()
+	s := newLensSetup(t, -0.14, 0)
+	ln := s.lines[2]
+	for i := range len(ln) / 3 {
+		ln[i].Y += 6.0 / 720
+	}
+	l, fit, err := geom.FitLens(s.lines, 16.0/9, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	med, worst := s.groundError(t, l)
+	t.Logf("dropped %d; k1 %.3f; ground %.1f/%.1f cm", fit.Dropped, l.K1, 100*med, 100*worst)
+	if fit.Dropped < len(ln)/3-1 || worst > 0.09 {
+		t.Fatalf("dropped %d of %d stray points; ground worst %.1f cm", fit.Dropped, len(ln)/3, 100*worst)
+	}
+}
