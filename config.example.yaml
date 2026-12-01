@@ -80,3 +80,6 @@ cameras:
       light_2: {ground: [5, 1], radius: 2.5, lead: 1s, hold: 8s}
       light_3: {ground: [1, 8], radius: 2.5, lead: 1s, hold: 8s}
       light_4: {ground: [5, 8], radius: 2.5, lead: 1s, hold: 8s}
+      # A light over a stretch (a path, a pool's side): level 1 anywhere in the area,
+      # fading over 1.5 m outside; only people who have moved (not a coat on a chair).
+      pool_light: {area: [[1, 5], [3, 5], [3, 8], [1, 8]], fade: 1.5m, lead: 1.5s, hold: 8s, moved: true}

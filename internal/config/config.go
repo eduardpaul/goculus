@@ -225,6 +225,9 @@ func (l *GuardLevel) scene() *scene.GuardLevel {
 type Point struct {
 	At     *XY           `yaml:"at"`
 	Ground *XY           `yaml:"ground"`
+	Area   Polygon       `yaml:"area"` // metres on the ground
+	Fade   Metres        `yaml:"fade"` // with area (1.5 m)
+	Moved  bool          `yaml:"moved"`
 	Radius float64       `yaml:"radius"`
 	Labels []string      `yaml:"labels"`
 	Lead   time.Duration `yaml:"lead"`
@@ -390,7 +393,11 @@ func (c Camera) Scene(name string, aspect float64) scene.Config {
 	}
 	for _, n := range sortedKeys(c.Points) {
 		p := c.Points[n]
-		pc := scene.PointConfig{Name: n, Radius: p.Radius, Labels: p.Labels, Lead: p.Lead, Hold: p.Hold, Step: p.Step}
+		pc := scene.PointConfig{Name: n, Radius: p.Radius, Labels: p.Labels, Lead: p.Lead, Hold: p.Hold, Step: p.Step,
+			Fade: float64(p.Fade), Moved: p.Moved}
+		if p.Area != nil {
+			pc.Area = p.Area.Geom()
+		}
 		if p.At != nil {
 			pt := p.At.Point()
 			pc.At = &pt

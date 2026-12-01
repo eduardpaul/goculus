@@ -97,8 +97,9 @@ func New(cfg Config) (*Scene, error) {
 		s.zones = append(s.zones, z)
 	}
 	for _, pc := range cfg.Points {
-		p := &point{cfg: pc, labels: labelSet(pc.Labels)}
+		p := &point{cfg: pc, labels: labelSet(pc.Labels), area: pc.Area}
 		switch {
+		case pc.Area != nil:
 		case pc.Ground != nil:
 			p.at = *pc.Ground
 		case s.ground != nil:
@@ -453,7 +454,10 @@ func (s *Scene) levels(out *Output, ts time.Time) {
 		if best > 0 {
 			p.id, p.eta = id, eta
 		}
-		changed := math.Abs(p.level-p.published) >= p.cfg.Step || (p.level == 0) != (p.published == 0)
+		// Reaching 0 or 1 is always published, however small the step: a light at 0.91 when
+		// it should be full, or just above 0 when it should be off, would stay so.
+		changed := math.Abs(p.level-p.published) >= p.cfg.Step ||
+			(p.level == 0) != (p.published == 0) || (p.level == 1) != (p.published == 1)
 		if !p.reported || changed {
 			p.reported, p.published = true, p.level
 			ps := PointState{Point: p.cfg.Name, Level: round2(p.level)}
@@ -469,7 +473,7 @@ func (s *Scene) levels(out *Output, ts time.Time) {
 func (s *Scene) nearest(p *point) (best float64, id int, eta *float64) {
 	lead := p.cfg.Lead.Seconds()
 	for _, o := range s.objects {
-		if o.track.State != track.StateTracked || !p.accepts(o.label) {
+		if o.track.State != track.StateTracked || !p.accepts(o.label) || (p.cfg.Moved && !o.arrived) {
 			continue
 		}
 		now, ok1 := s.place(o.pos)
@@ -477,14 +481,21 @@ func (s *Scene) nearest(p *point) (best float64, id int, eta *float64) {
 		if !ok1 || !ok2 {
 			continue
 		}
-		dNow, dPred := geom.Dist(now, p.at), geom.Dist(pred, p.at)
-		lvl := falloff(min(dNow, dPred) / p.cfg.Radius)
+		var dNow, dPred, span float64
+		if p.area != nil { // distance to the area: 0 inside
+			dNow, dPred, span = p.area.Distance(now), p.area.Distance(pred), p.cfg.Fade
+		} else {
+			dNow, dPred, span = geom.Dist(now, p.at), geom.Dist(pred, p.at), p.cfg.Radius
+		}
+		lvl := falloff(min(dNow, dPred) / span)
 		if lvl <= best {
 			continue
 		}
 		best, id, eta = lvl, o.id, nil
 		switch approach := (dNow - dPred) / lead; {
-		case dNow <= 0.15*p.cfg.Radius:
+		case p.area != nil && dNow == 0:
+			eta = ptr(0.0)
+		case p.area == nil && dNow <= 0.15*p.cfg.Radius:
 			eta = ptr(0.0)
 		case approach > 0:
 			eta = ptr(round2(dNow / approach))

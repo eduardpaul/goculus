@@ -69,7 +69,25 @@ func (s *Scene) Config(rng *rand.Rand, cam string) map[string]any {
 	}
 	points := map[string]any{}
 	for name, p := range s.Points {
-		points[name] = map[string]any{"ground": p.Ground, "radius": p.Radius}
+		pc := map[string]any{}
+		if p.Area != nil {
+			pc["area"], pc["fade"] = p.Area, p.Fade
+		} else {
+			pc["ground"], pc["radius"] = p.Ground, p.Radius
+		}
+		if p.Lead > 0 {
+			pc["lead"] = p.Lead.String()
+		}
+		if p.Hold > 0 {
+			pc["hold"] = p.Hold.String()
+		}
+		if p.Moved {
+			pc["moved"] = true
+		}
+		if p.Labels != nil {
+			pc["labels"] = p.Labels
+		}
+		points[name] = pc
 	}
 	camCfg := map[string]any{
 		"detect":    cam,

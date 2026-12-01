@@ -482,8 +482,30 @@ radius in metres with calibration, else image heights:
   edge of the radius;
 - `eta`: seconds until the nearest approaching object reaches the point at its current
   speed (0 if there), for the fade time;
-- published when the level changes by `step` (0.1) or crosses 0, at most at the frame
-  rate.
+- published when the level changes by `step` (0.1), or reaches 0 or 1 (a light left at
+  0.91 when it should be full would stay so), at most at the frame rate.
+
+**Areas.** A light that lights a stretch (a path, a pool's side) rather than a spot gets
+an `area` (a ground polygon, metres) instead of `ground` and `radius`: level 1 anywhere
+inside it, falling to 0 over `fade` metres (1.5) outside; the ETA is to its edge. A circle
+fits a stretch badly: on the synthetic backyard, someone walking along the far side of
+the pool lit circles at the pool's centreline to 0.3. Neighbouring areas overlap through
+their fades, so at a border both lights are partly on.
+
+**`moved: true`:** only objects seen moving count (`arrived`). A thing the detector takes
+for a person and that never moves (a coat on a chair, a statue) lights nothing; someone
+who walked in and sat down keeps their light. Limit: when a person walks right past the
+phantom (20 cm), their tracks can swap and the phantom inherits the movement (1 run in
+10 on the synthetic backyard; never at 0.6 m). Exclude a repeat phantom with `ignore`.
+
+On the synthetic backyard with four area lights (`examples/synth/backyard.yaml`,
+`TestBackyardLights`): each light reaches half its level 0.6–2.4 s before a walker gets
+to its stretch; walking along the pool's far side lights it fully; standing at the end
+keeps it full and steady; everything is off 8 s (the hold) and a moment after the walker
+goes in; a still "person" by the pool lights nothing; a light comes up 0.6 s after
+someone appears (two frames to confirm, three to see them move), before the camera's and
+Zigbee's delays. The plan for the real backyard's lights is in the services repo
+(`goculus/backyard-lights.md`).
 
 ## People: heights, posture, children
 

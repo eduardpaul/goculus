@@ -122,8 +122,14 @@ type ZoneSpec struct {
 
 // PointSpec is a point for the generated config.
 type PointSpec struct {
-	Ground P2      `yaml:"ground"`
-	Radius float64 `yaml:"radius"`
+	Ground *P2           `yaml:"ground"`
+	Radius float64       `yaml:"radius"`
+	Area   []P2          `yaml:"area"` // instead of ground and radius
+	Fade   float64       `yaml:"fade"`
+	Lead   time.Duration `yaml:"lead"`
+	Hold   time.Duration `yaml:"hold"`
+	Moved  bool          `yaml:"moved"`
+	Labels []string      `yaml:"labels"`
 }
 
 // Load reads a scene.

@@ -27,6 +27,8 @@ type annotator struct {
 	scn    *scene.Scene
 	zones  map[string][]geom.Point // image outline of each zone (from the sim's camera)
 	levels map[string]string       // zone → current guard level
+	lights map[string][]geom.Point // image outline of each light's area
+	lit    map[string]float64      // light → its level
 	recent []shown                 // approach events still on screen
 }
 
@@ -48,20 +50,32 @@ func newAnnotator(sc *sim.Scene, cfgYAML []byte, cam string) (*annotator, error)
 	}
 	tc := f.Tracker(sc.FPS)
 	tc.Aspect = aspect
-	a := &annotator{sc: sc, tr: track.New(tc), scn: scn, zones: map[string][]geom.Point{}, levels: map[string]string{}}
+	a := &annotator{sc: sc, tr: track.New(tc), scn: scn, zones: map[string][]geom.Point{}, levels: map[string]string{},
+		lights: map[string][]geom.Point{}, lit: map[string]float64{}}
 	for name, z := range sc.Zones {
-		for i, p := range z.Ground {
-			q := z.Ground[(i+1)%len(z.Ground)]
-			for k := range 20 {
-				t := float64(k) / 20
-				x, y, _, ok := sc.Camera.Project(sim.Vec3{X: p[0] + t*(q[0]-p[0]), Y: p[1] + t*(q[1]-p[1])})
-				if ok {
-					a.zones[name] = append(a.zones[name], geom.Point{X: x, Y: y})
-				}
-			}
+		a.zones[name] = outline(sc, z.Ground)
+	}
+	for name, p := range sc.Points {
+		if p.Area != nil {
+			a.lights[name] = outline(sc, p.Area)
 		}
 	}
 	return a, nil
+}
+
+// outline is a ground polygon as the sim's camera sees it.
+func outline(sc *sim.Scene, pg []sim.P2) []geom.Point {
+	var out []geom.Point
+	for i, p := range pg {
+		q := pg[(i+1)%len(pg)]
+		for k := range 20 {
+			t := float64(k) / 20
+			if x, y, _, ok := sc.Camera.Project(sim.Vec3{X: p[0] + t*(q[0]-p[0]), Y: p[1] + t*(q[1]-p[1])}); ok {
+				out = append(out, geom.Point{X: x, Y: y})
+			}
+		}
+	}
+	return out
 }
 
 var levelColour = map[string]color.RGBA{
@@ -87,6 +101,9 @@ func (a *annotator) frame(img *image.RGBA, ts time.Time, t float64, dets []detec
 	out := a.scn.Update(ts, res)
 	for _, g := range out.Guards {
 		a.levels[g.Zone] = g.Level
+	}
+	for _, p := range out.Points {
+		a.lit[p.Point] = p.Level
 	}
 	for _, e := range out.Events {
 		if e.Type == scene.EventZoneApproach {
@@ -126,6 +143,21 @@ func (a *annotator) frame(img *image.RGBA, ts time.Time, t float64, dets []detec
 		}
 		c.Polyline(a.zones[n], levelColour[l], width, true)
 		c.Text(a.zones[n][0], n+" "+cmpOr(l, "none"), levelColour[l])
+	}
+
+	lights := make([]string, 0, len(a.lights))
+	for n := range a.lights {
+		lights = append(lights, n)
+	}
+	slices.Sort(lights)
+	for _, n := range lights { // a light's area: brighter and thicker with its level
+		l, pg := a.lit[n], a.lights[n]
+		for i := range pg {
+			c.Line(pg[i], pg[(i+1)%len(pg)], overlay.Yellow, 1+int(3*l), 0.25+0.75*l)
+		}
+		if len(pg) > 0 {
+			c.Text(geom.Point{X: pg[0].X + 0.005, Y: pg[0].Y + 0.005}, fmt.Sprintf("%s %3.0f%%", n, 100*l), overlay.Yellow)
+		}
 	}
 
 	views := map[int]scene.Object{}

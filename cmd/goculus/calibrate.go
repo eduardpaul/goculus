@@ -252,16 +252,7 @@ func drawZones(c *overlay.Canvas, sc scene.Config, g *ground) {
 	for _, z := range sc.Zones {
 		pg := z.Polygon
 		if z.Ground != nil && g != nil {
-			pg = nil
-			for i, a := range z.Ground {
-				b := z.Ground[(i+1)%len(z.Ground)]
-				for k := range 20 {
-					t := float64(k) / 20
-					if p, ok := g.image(geom.Point{X: a.X + t*(b.X-a.X), Y: a.Y + t*(b.Y-a.Y)}); ok {
-						pg = append(pg, p)
-					}
-				}
-			}
+			pg = groundOutline(g, z.Ground)
 		}
 		if len(pg) == 0 {
 			continue
@@ -274,6 +265,22 @@ func drawZones(c *overlay.Canvas, sc scene.Config, g *ground) {
 		c.Polyline(pg, col, 2, true)
 		c.Text(pg[0], label, col)
 	}
+}
+
+// groundOutline is a ground polygon as the camera sees it: its edges sampled, so they bend
+// with the view (and the lens).
+func groundOutline(g *ground, pg geom.Polygon) []geom.Point {
+	var out []geom.Point
+	for i, a := range pg {
+		b := pg[(i+1)%len(pg)]
+		for k := range 20 {
+			t := float64(k) / 20
+			if p, ok := g.image(geom.Point{X: a.X + t*(b.X-a.X), Y: a.Y + t*(b.Y-a.Y)}); ok {
+				out = append(out, p)
+			}
+		}
+	}
+	return out
 }
 
 // verticals is the height calibration: the vertical references and how each measures back.
@@ -391,6 +398,14 @@ func drawPoints(c *overlay.Canvas, sc scene.Config, g *ground) error {
 		var center geom.Point
 		var ring []geom.Point
 		switch {
+		case p.Area != nil && g != nil:
+			outline := groundOutline(g, p.Area)
+			if len(outline) == 0 {
+				continue
+			}
+			c.Polyline(outline, overlay.Magenta, 2, true)
+			c.Text(outline[0], fmt.Sprintf("light %s (fade %gm)", p.Name, p.Fade), overlay.Magenta)
+			continue
 		case p.Ground != nil && g != nil:
 			ok := false
 			if center, ok = g.image(*p.Ground); !ok {

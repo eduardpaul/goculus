@@ -116,9 +116,18 @@ type GuardLevel struct {
 // ground in metres (Ground: measured in the garden, shared by every camera).
 type PointConfig struct {
 	Name   string
-	At     *geom.Point   // image position
-	Ground *geom.Point   // ground position, metres (needs Config.Ground)
-	Radius float64       // metres with ground, else image heights
+	At     *geom.Point // image position
+	Ground *geom.Point // ground position, metres (needs Config.Ground)
+	Radius float64     // metres with ground, else image heights
+	// Area: a stretch of ground (metres; needs Config.Ground) instead of a spot: the level
+	// is 1 anywhere inside it and falls to 0 over Fade metres outside. A light that lights
+	// a path or a pool's side rather than a spot. Exactly one of At, Ground and Area.
+	Area geom.Polygon
+	Fade float64 // metres (1.5), with Area
+	// Moved: only objects seen moving count (Object.Arrived). A thing the detector takes
+	// for a person but never moves (a coat on a chair, a statue) lights nothing; a person
+	// who walked in and sat down keeps their light.
+	Moved  bool
 	Labels []string      // (person)
 	Lead   time.Duration // also look at where objects will be this far ahead (1 s)
 	Hold   time.Duration // keep a level this long before it drops (5 s)
@@ -131,6 +140,7 @@ const (
 	defaultInertia     = 3
 	defaultLeave       = 3 * time.Second
 	defaultLead        = time.Second
+	defaultFade        = 1.5 // metres
 	defaultHold        = 5 * time.Second
 	defaultStep        = 0.1
 	maxGroundRMS       = 0.5 // metres: worse than this, the ground points disagree
@@ -213,12 +223,33 @@ func (c Config) withDefaults() (Config, error) {
 			errs = append(errs, fmt.Errorf("point %d: name %q missing or repeated", i, p.Name))
 		}
 		names[p.Name] = true
-		if p.Radius <= 0 {
-			errs = append(errs, fmt.Errorf("point %s: radius must be positive", p.Name))
+		given := 0
+		for _, ok := range []bool{p.At != nil, p.Ground != nil, p.Area != nil} {
+			if ok {
+				given++
+			}
 		}
 		switch {
-		case (p.At == nil) == (p.Ground == nil):
-			errs = append(errs, fmt.Errorf("point %s: give either at (image) or ground (metres)", p.Name))
+		case given != 1:
+			errs = append(errs, fmt.Errorf("point %s: give one of at (image), ground (metres) or area (metres)", p.Name))
+		case p.Area != nil:
+			if !calibrated {
+				errs = append(errs, fmt.Errorf("point %s: area needs the camera's ground calibration", p.Name))
+			}
+			if len(p.Area) < 3 {
+				errs = append(errs, fmt.Errorf("point %s: area needs at least 3 points", p.Name))
+			}
+			if p.Radius != 0 {
+				errs = append(errs, fmt.Errorf("point %s: an area has fade, not radius", p.Name))
+			}
+			if p.Fade < 0 {
+				errs = append(errs, fmt.Errorf("point %s: fade must be positive", p.Name))
+			}
+			if p.Fade == 0 {
+				p.Fade = defaultFade
+			}
+		case p.Radius <= 0:
+			errs = append(errs, fmt.Errorf("point %s: radius must be positive", p.Name))
 		case p.Ground != nil && !calibrated:
 			errs = append(errs, fmt.Errorf("point %s: ground needs the camera's ground calibration", p.Name))
 		case p.At != nil && (p.At.X < 0 || p.At.X > 1 || p.At.Y < 0 || p.At.Y > 1):

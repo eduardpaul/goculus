@@ -85,11 +85,13 @@ zones:
       adult_nearby: 2m
       hold: 10s
 
+# The four lights (~/services/goculus/backyard-lights.md): each lights a stretch of the
+# yard; level 1 inside it, fading over 1.5 m outside; only people who have moved.
 points:
-  light_1: {ground: [1.0, 2.0], radius: 2.5}
-  light_2: {ground: [7.5, 2.0], radius: 2.5}
-  light_3: {ground: [7.5, 9.0], radius: 2.5}
-  light_4: {ground: [7.5, 12.5], radius: 2.0}
+  luz-jardin:      {area: [[0.5, 0], [4.5, 0], [4.5, 1.5], [0.5, 1.5]],     fade: 1.5, lead: 1.5s, hold: 8s, moved: true}  # back door
+  luz-jardin-paso: {area: [[0, 1.5], [5.5, 1.5], [5.5, 4.3], [0, 4.3]],     fade: 1.5, lead: 1.5s, hold: 8s, moved: true}  # door to pool
+  luz-piscina-1:   {area: [[0, 4.3], [5.5, 4.3], [5.5, 8.7], [0, 8.7]],     fade: 1.5, lead: 1.5s, hold: 8s, moved: true}  # pool, first half
+  luz-piscina-2:   {area: [[0, 8.7], [5.5, 8.7], [5.5, 13.2], [0, 13.2]],   fade: 1.5, lead: 1.5s, hold: 8s, moved: true}  # pool, second half
 
 people:
   # 1. An adult walks to the barbecue, crouches there 10 s, walks back.

@@ -470,3 +470,112 @@ func TestHeightSkipsCutBoxes(t *testing.T) {
 		}
 	}
 }
+
+// A light over a stretch of the lawn: x 1–3, y 5–8 (metres), fading over 1.5 m.
+func areaLight(moved bool) Config {
+	return Config{Cam: "yard", Ground: lawn, Points: []PointConfig{{
+		Name: "pool", Area: geom.Polygon{{X: 1, Y: 5}, {X: 3, Y: 5}, {X: 3, Y: 8}, {X: 1, Y: 8}},
+		Lead: time.Second, Hold: 2 * time.Second, Moved: moved,
+	}}}
+}
+
+func lastPoint(r *recorder, name string) PointState {
+	ps := r.points[name]
+	return ps[len(ps)-1]
+}
+
+// Inside the area the level is 1 wherever you are (a person on the far side of a pool
+// lights it fully); just outside it fades; walking towards it, it rises before you get
+// there, with an ETA.
+func TestAreaPointLevels(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		at     geom.Point
+		lo, hi float64
+	}{
+		{"inside, middle", geom.Point{X: 2, Y: 6.5}, 1, 1},
+		{"inside, at a corner", geom.Point{X: 2.95, Y: 7.95}, 1, 1},
+		{"1 m outside", geom.Point{X: 4, Y: 6.5}, 0.2, 0.32},
+		{"2 m outside", geom.Point{X: 5, Y: 6.5}, 0, 0},
+	} {
+		r := newRecorder(t, areaLight(false))
+		for f := range 5 {
+			r.frame(f, track.Result{Tracks: []track.Track{walker(t, 1, 0, tc.at, 0, 0)}})
+		}
+		if l := lastPoint(r, "pool").Level; l < tc.lo || l > tc.hi {
+			t.Errorf("%s: level %.2f, want %.2f–%.2f", tc.name, l, tc.lo, tc.hi)
+		}
+	}
+
+	// Walking up the lawn at 1.4 m/s from y = 1 towards the area (which starts at y = 5).
+	r := newRecorder(t, areaLight(false))
+	risen, entered := -1, -1
+	for f := range 25 {
+		r.frame(f, track.Result{Tracks: []track.Track{walker(t, 1, f, geom.Point{X: 2, Y: 1}, 0, 1.4)}})
+		y := 1 + 1.4*float64(f)/fps
+		if p := lastPoint(r, "pool"); risen < 0 && p.Level >= 0.5 {
+			risen = f
+			if p.ETA == nil || *p.ETA <= 0 {
+				t.Errorf("rising before arriving without an ETA: %+v", p)
+			}
+		}
+		if entered < 0 && y >= 5 {
+			entered = f
+		}
+	}
+	if risen < 0 || entered-risen < 5 { // 1 s at 5 fps
+		t.Fatalf("level 0.5 at frame %d, area entered at frame %d: want a second ahead at least", risen, entered)
+	}
+}
+
+// moved: someone standing still since they appeared (or a coat the detector takes for a
+// person) lights nothing; once they move, they do.
+func TestAreaPointMovedOnly(t *testing.T) {
+	t.Parallel()
+	still := geom.Point{X: 2, Y: 6}
+	for _, moved := range []bool{false, true} {
+		r := newRecorder(t, areaLight(moved))
+		for f := range 20 {
+			r.frame(f, track.Result{Tracks: []track.Track{walker(t, 1, 0, still, 0, 0)}})
+		}
+		want := 1.0
+		if moved {
+			want = 0
+		}
+		if l := lastPoint(r, "pool").Level; l != want {
+			t.Errorf("moved %v: a person who never moved: level %.2f, want %.0f", moved, l, want)
+		}
+	}
+	// A person who walks in and stops counts, standing or not.
+	r := newRecorder(t, areaLight(true))
+	f := 0
+	for ; f < 15; f++ { // walks from y = 3 to y = 6.15
+		r.frame(f, track.Result{Tracks: []track.Track{walker(t, 1, f, geom.Point{X: 2, Y: 3}, 0, 1.05)}})
+	}
+	stop := walker(t, 1, f, geom.Point{X: 2, Y: 3}, 0, 1.05)
+	stop.VX, stop.VY = 0, 0
+	for end := f + 50; f < end; f++ { // then stands there 10 s
+		r.frame(f, track.Result{Tracks: []track.Track{stop}})
+	}
+	if l := lastPoint(r, "pool").Level; l != 1 {
+		t.Fatalf("walked in and stopped: level %.2f, want 1", l)
+	}
+}
+
+func TestAreaPointConfigErrors(t *testing.T) {
+	t.Parallel()
+	area := geom.Polygon{{X: 1, Y: 5}, {X: 3, Y: 5}, {X: 3, Y: 8}}
+	for name, pc := range map[string]PointConfig{
+		"area and ground":  {Name: "p", Area: area, Ground: &geom.Point{X: 1, Y: 1}},
+		"area with radius": {Name: "p", Area: area, Radius: 2},
+		"two points":       {Name: "p", Area: geom.Polygon{{X: 1, Y: 5}, {X: 3, Y: 5}}},
+	} {
+		if _, err := New(Config{Cam: "yard", Ground: lawn, Points: []PointConfig{pc}}); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+	if _, err := New(Config{Cam: "yard", Points: []PointConfig{{Name: "p", Area: area}}}); err == nil {
+		t.Error("an area without calibration accepted")
+	}
+}

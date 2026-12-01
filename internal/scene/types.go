@@ -194,8 +194,9 @@ func (z *zone) accepts(label string) bool { return z.labels == nil || z.labels[l
 type point struct {
 	cfg       PointConfig
 	labels    map[string]bool
-	at        geom.Point // ground metres, or image heights
-	level     float64    // current (held) level
+	at        geom.Point // ground metres, or image heights (not for areas)
+	area      geom.Polygon
+	level     float64 // current (held) level
 	heldUntil time.Time
 	id        int
 	eta       *float64

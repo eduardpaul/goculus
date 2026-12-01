@@ -116,7 +116,7 @@ func TestExampleConfig(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(f.Cameras) != 2 || len(f.Cameras["backyard"].Points) != 4 {
+	if len(f.Cameras) != 2 || len(f.Cameras["backyard"].Points) != 5 || f.Cameras["backyard"].Points["pool_light"].Area == nil {
 		t.Fatalf("example: %+v", f.Cameras)
 	}
 }
