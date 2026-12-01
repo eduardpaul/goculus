@@ -183,7 +183,7 @@ func (s *Scene) object(tk track.Track) (*object, bool) {
 		o.succeeded = false
 	}
 	o.speed = s.speedOf(tk, o.pos)
-	if tk.Label == "person" && tk.State == track.StateTracked && tk.Keypoints != nil {
+	if tk.Label == "person" && tk.State == track.StateTracked { // keypoints if any, else the box
 		if o.person == nil {
 			o.person = &person.Tracker{}
 		}

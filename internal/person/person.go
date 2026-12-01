@@ -1,8 +1,8 @@
-// Package person reads a person's posture from pose keypoints and, over the life of a
-// track, whether they are a child or an adult.
+// Package person reads a person's posture and, over the life of a track, whether they are
+// a child or an adult.
 //
-// Per frame, Observe turns the keypoints (and the measured height, when the camera is
-// calibrated for heights) into a posture and evidence:
+// Per frame, Observe turns the measured height (when the camera is calibrated for heights)
+// and the pose keypoints (when there is a pose model) into a posture and evidence:
 //
 //   - height, only while standing: under ~1.3 m is a child, over ~1.5 m an adult;
 //   - legs against torso, only while standing: about 1.1 for a toddler, 1.4 for a
@@ -11,6 +11,11 @@
 //     0.53 for a child, 0.44 for an adult;
 //   - crawling (torso horizontal, low): weak evidence of a small child, only for tracks
 //     never measured standing.
+//
+// Without keypoints (no pose model, or it missed the person) the box alone tells: a narrow
+// box is someone standing, and gives its height; anything else gives nothing. Height does
+// most of the work; keypoints add a faster decision for people whose box can't be measured
+// yet (cut by the frame) and the postures that have no height (crawling, sitting).
 //
 // A crouching or sitting adult gives no height or leg evidence, so kneeling at the pool
 // doesn't turn an adult into a child. Class accumulates the evidence as log-odds over the
@@ -69,12 +74,39 @@ func angle(a, b, c pt) float64 { // at b, degrees
 // Observe reads one frame's detection: its keypoints and box (camera coordinates,
 // normalized). aspect is the image's width/height. height is the measured standing height
 // for this box, or 0 if the camera has no height calibration (it is used only when the
-// posture is standing).
+// posture is standing). Without keypoints showing the torso, the box alone is read.
 func Observe(d detect.Det, aspect, height float64) Observation {
+	if o, ok := observePose(d, aspect, height); ok {
+		return o
+	}
+	return observeBox(d, aspect, height)
+}
+
+// standingBox is the widest box (width/height, in pixels) read as someone standing when
+// there are no keypoints: walking people are 0.25–0.45; crouching, sitting and crawling
+// are wider.
+const standingBox = 0.5
+
+// observeBox reads a box without keypoints: standing, with its height, when it's narrow;
+// nothing otherwise (a wide box may be a crouch, a crawl, or two people).
+func observeBox(d detect.Det, aspect, height float64) Observation {
+	var o Observation
+	h := float64(d.Y2 - d.Y1)
+	if h <= 0 || height <= 0 {
+		return o
+	}
+	if float64(d.X2-d.X1)*aspect/h < standingBox {
+		o.Posture, o.Height = Standing, height
+	}
+	return o
+}
+
+// observePose reads the keypoints; ok is false when they don't show the torso.
+func observePose(d detect.Det, aspect, height float64) (Observation, bool) {
 	var o Observation
 	kps := d.Keypoints
 	if len(kps) < detect.NumKeypoints {
-		return o
+		return o, false
 	}
 	p := func(i int) (pt, bool) {
 		k := kps[i]
@@ -85,13 +117,13 @@ func Observe(d detect.Det, aspect, height float64) Observation {
 	lh, ok3 := p(detect.KpLeftHip)
 	rh, ok4 := p(detect.KpRightHip)
 	if !ok1 || !ok2 || !ok3 || !ok4 {
-		return o
+		return o, false
 	}
 	sh, hip := midp(ls, rs), midp(lh, rh)
 	torso := hip.sub(sh)
 	torsoLen := torso.len()
 	if torsoLen < 1e-6 {
-		return o
+		return o, false
 	}
 	// Torso far from vertical (or upside down in the image): lying or crawling.
 	if torso.y <= 0 || math.Atan2(math.Abs(torso.x), torso.y)*180/math.Pi > 55 {
@@ -108,7 +140,7 @@ func Observe(d detect.Det, aspect, height float64) Observation {
 	if sw := ls.sub(rs).len(); ok5 && ok6 && sw > 0.35*torsoLen {
 		o.HeadRatio = le.sub(re).len() / sw
 	}
-	return o
+	return o, true
 }
 
 // minLeg is the leg length (hip to ankle, fraction of the image height) below which knee

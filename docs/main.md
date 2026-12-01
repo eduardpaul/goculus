@@ -463,8 +463,26 @@ from one crawling. Two sources, both optional:
   ~20 cm tall (the box's bottom is the nearest toes, its top the back of the head);
   child decisions there lean on the pose. `calibrate` draws the references with what
   they measure back and a 1.7 m pole on every ground mark.
-- **Pose** (`detector.pose`: a YOLOv8 pose HEF, e.g. `yolov8s_pose_h8.hef`): the 17
-  COCO keypoints of every person, merged into the detector's person boxes by IoU.
+- **Pose** (optional, `detector.pose`: a YOLOv8 pose HEF, e.g. `yolov8s_pose_h8.hef`):
+  the 17 COCO keypoints of every person, merged into the detector's person boxes by IoU.
+  It runs only on frames with people.
+
+**Heights do most of the work; pose is an addition.** Without keypoints (no pose model,
+or it missed someone) a narrow box (width/height under 0.5) is someone standing and gives
+its height; a wider one gives nothing. On the synthetic backyard both modes give every
+person the same class once they've been measured standing; pose adds:
+
+- a fast decision for people whose box can't be measured yet: dad walking in at the
+  image's bottom edge (his box cut by the frame) stayed undecided for ~3 s without
+  pose, so counted as a child: a false critical at the pool; with pose, a notice;
+- children with no standing height: a crawling toddler is a child with pose, undecided
+  without (guards warn all the same: undecided counts as a child);
+- the posture (standing, crouching, sitting, lying).
+
+Proportions alone are weak: on real photos without a height, 3 of 6 people right (a man
+walking away in a long jacket read as a child, a 10-year-old as an adult). The cost of
+pose on the Hailo, three cameras of people: 92 → 129 ms per batch, +7 % CPU, +56 MB.
+Without height calibration there are only proportions: calibrate the verticals.
 
 `internal/person` reads, per frame, a **posture** (standing, crouching, sitting, lying:
 torso angle, knee angles, legs against torso, box shape; doubtful frames are unknown) and
@@ -775,11 +793,12 @@ cameras get calibrated and checked on real footage; the synthetic scene is for l
   lights following one and two people with lead, ETA and hold, guards continuing broken
   tracks), heights (metrology against the synthetic camera, with tape errors and lens
   distortion; leaning people near the edges), people (adult, short adult, child,
-  toddler walking and crawling; an adult crouching for 30 s stays adult), config
+  toddler walking and crawling; an adult crouching for 30 s stays adult; the same
+  without keypoints, where the crawler stays undecided), config
   parsing; to come: clip range selection.
 - **End to end on synthetic scenes:** `TestBackyard` (internal/sim) runs the backyard
   through the simulated detector, the tracker and the scene, configured from the
-  installer's (noisy) config, with three seeds: toddler critical before the pool, never
+  installer's (noisy) config, with three seeds, with and without pose: toddler critical before the pool, never
   critical with dad beside them, running child warned by ETA more than a metre out,
   crawler warned as a child, mum cleaning the pool never above notice, child at the
   barbecue warned, six tracks for six people.

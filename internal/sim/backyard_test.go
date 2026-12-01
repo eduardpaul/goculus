@@ -1,6 +1,7 @@
 package sim_test
 
 import (
+	"fmt"
 	"math/rand/v2"
 	"slices"
 	"testing"
@@ -17,9 +18,10 @@ import (
 
 // run plays the synthetic backyard through what goculus runs on a camera: the simulated
 // detector (YOLO-like noise and misses), the tracker and the scene, configured from the
-// installer's config (calibration marks with tape and reading errors). It returns every
-// event and every guard state, with their time in seconds from the start.
-func run(t *testing.T, seed uint64) ([]scene.Event, []guardAt, int) {
+// installer's config (calibration marks with tape and reading errors), with or without a
+// pose model. It returns every event and every guard state, with their time in seconds
+// from the start.
+func run(t *testing.T, seed uint64, pose bool) ([]scene.Event, []guardAt, int) {
 	t.Helper()
 	sc, err := sim.Load("../../examples/synth/backyard.yaml")
 	if err != nil {
@@ -50,6 +52,11 @@ func run(t *testing.T, seed uint64) ([]scene.Event, []guardAt, int) {
 	for i := range sc.Frames() {
 		ts := base.Add(time.Duration(sc.Time(i) * float64(time.Second)))
 		dets := sc.Truth(i).Detections(rng, sim.DefaultNoise)
+		if !pose {
+			for j := range dets {
+				dets[j].Keypoints = nil
+			}
+		}
 		dets = slices.DeleteFunc(dets, func(d detect.Det) bool { return !scn.Keep(d) })
 		out := scn.Update(ts, tr.Update(dets, ts))
 		for _, e := range out.Events {
@@ -102,11 +109,20 @@ func sec(ts time.Time) float64 {
 }
 
 // TestBackyard checks the stories of examples/synth/backyard.yaml, with three seeds of
-// detector noise and calibration error.
+// detector noise and calibration error, with a pose model and without (heights only).
 func TestBackyard(t *testing.T) {
 	t.Parallel()
+	for _, pose := range []bool{true, false} {
+		t.Run(fmt.Sprintf("pose %v", pose), func(t *testing.T) {
+			t.Parallel()
+			backyard(t, pose)
+		})
+	}
+}
+
+func backyard(t *testing.T, pose bool) {
 	for _, seed := range []uint64{1, 2, 3} {
-		events, guards, people := run(t, seed)
+		events, guards, people := run(t, seed, pose)
 
 		// The toddler walks to the pool alone: critical before reaching the edge (at
 		// 41 s), as a child.
@@ -129,10 +145,11 @@ func TestBackyard(t *testing.T) {
 		} else if e.Distance == nil || *e.Distance < 1 || e.ETA == nil {
 			t.Errorf("seed %d: running child: warning at %v m eta %v, want > 1 m by ETA", seed, e.Distance, e.ETA)
 		}
-		// The crawling toddler: warning as a child before reaching 1.5 m (t ≈ 102 s).
+		// The crawling toddler: warning before reaching 1.5 m (t ≈ 102 s); as a child with
+		// the pose (without it a crawler has no height: undecided, which warns all the same).
 		if e, ok := first(events, "pool", "warning", 88, 108); !ok {
 			t.Errorf("seed %d: crawler: no warning", seed)
-		} else if e.Class != "child" {
+		} else if pose && e.Class != "child" {
 			t.Errorf("seed %d: crawler: warning as %q", seed, e.Class)
 		}
 		// Mum walks in (120 s) and crouches at the pool's edge 127–140 s: never above

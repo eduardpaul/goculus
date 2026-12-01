@@ -51,8 +51,9 @@ func metrology(t *testing.T, c *sim.Camera) *geom.Metrology {
 }
 
 // observeAll runs the scene through the simulated detector (noise as YOLO on a 640 input)
-// and Observe, with heights measured from the noisy boxes, as goculus does.
-func observeAll(t *testing.T, sc *sim.Scene, seed uint64) (*Tracker, map[Posture]int) {
+// and Observe, with heights measured from the noisy boxes, as goculus does; without
+// keypoints when pose is false (a camera without a pose model).
+func observeAll(t *testing.T, sc *sim.Scene, seed uint64, pose bool) (*Tracker, map[Posture]int) {
 	t.Helper()
 	rng := rand.New(rand.NewPCG(seed, 1))
 	m := metrology(t, &sc.Camera)
@@ -61,6 +62,9 @@ func observeAll(t *testing.T, sc *sim.Scene, seed uint64) (*Tracker, map[Posture
 	for i := range sc.Frames() {
 		truth := sc.Truth(i)
 		for _, d := range truth.Detections(rng, sim.DefaultNoise) {
+			if !pose {
+				d.Keypoints = nil
+			}
 			cx := float64(d.X1+d.X2) / 2
 			h := m.HeightToRow(geom.Point{X: cx, Y: float64(d.Y2)}, float64(d.Y1))
 			o := Observe(d, 16.0/9, h)
@@ -97,7 +101,7 @@ func TestClassifies(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			tr, postures := observeAll(t, scene(t, tt.kind, tt.height, tt.path), 7)
+			tr, postures := observeAll(t, scene(t, tt.kind, tt.height, tt.path), 7, true)
 			if tr.Class() != tt.want {
 				t.Errorf("class %q (score %.2f), want %q; postures %v", tr.Class(), tr.Score(), tt.want, postures)
 			}
@@ -118,7 +122,7 @@ func TestCrouchingAdultStaysAdult(t *testing.T) {
 		{T: 7 * time.Second, At: sim.P2{5.3, 10}, Posture: sim.Crouch},
 		{T: 40 * time.Second, At: sim.P2{5.3, 10}, Posture: sim.Crouch},
 	}
-	tr, postures := observeAll(t, scene(t, "adult", 1.65, path), 11)
+	tr, postures := observeAll(t, scene(t, "adult", 1.65, path), 11, true)
 	if tr.Class() != Adult || tr.Posture() != Crouched {
 		t.Fatalf("class %q (%.2f) posture %q, want adult crouching; postures %v", tr.Class(), tr.Score(), tr.Posture(), postures)
 	}
@@ -136,5 +140,58 @@ func TestObserveNeedsTorso(t *testing.T) {
 	tr.Add(Observation{})
 	if tr.Class() != Undecided || tr.Score() != 0.5 {
 		t.Fatal("no evidence decided something")
+	}
+}
+
+// Without a pose model, the box's height decides people seen standing; a crawler stays
+// undecided (guards treat that as a child), and an adult crouching for 30 s stays adult.
+func TestClassifiesWithoutPose(t *testing.T) {
+	t.Parallel()
+	crouch := []sim.Waypoint{
+		{T: 0, At: sim.P2{9, 2}},
+		{T: 6 * time.Second, At: sim.P2{5.4, 10}},
+		{T: 7 * time.Second, At: sim.P2{5.3, 10}, Posture: sim.Crouch},
+		{T: 40 * time.Second, At: sim.P2{5.3, 10}, Posture: sim.Crouch},
+	}
+	tests := []struct {
+		name   string
+		kind   string
+		height float64
+		path   []sim.Waypoint
+		want   Class
+	}{
+		{"adult walking", "adult", 1.78, walk(sim.P2{2, 1}, sim.P2{7, 9}, 8, sim.Stand), Adult},
+		{"short adult", "adult", 1.55, walk(sim.P2{6, 3}, sim.P2{6, 10}, 8, sim.Stand), Adult},
+		{"child walking", "child", 1.15, walk(sim.P2{8, 6}, sim.P2{5, 9}, 6, sim.Stand), Child},
+		{"toddler walking", "toddler", 0.85, walk(sim.P2{3, 1}, sim.P2{2.6, 4.4}, 7, sim.Stand), Child},
+		{"toddler crawling", "toddler", 0.8, walk(sim.P2{8.5, 7}, sim.P2{5.4, 7.2}, 15, sim.Crawl), Undecided},
+		{"adult crouching", "adult", 1.65, crouch, Adult},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			for _, seed := range []uint64{7, 8, 9} {
+				tr, postures := observeAll(t, scene(t, tt.kind, tt.height, tt.path), seed, false)
+				if tr.Class() != tt.want {
+					t.Errorf("seed %d: class %q (score %.2f, height %.2f), want %q; postures %v",
+						seed, tr.Class(), tr.Score(), tr.Height(), tt.want, postures)
+				}
+			}
+		})
+	}
+}
+
+func TestObserveBox(t *testing.T) {
+	t.Parallel()
+	narrow := detect.Det{X1: 0.50, X2: 0.52, Y1: 0.3, Y2: 0.6} // 0.02·16/9 / 0.3 = 0.12
+	wide := detect.Det{X1: 0.50, X2: 0.60, Y1: 0.4, Y2: 0.6}   // 0.89
+	if o := Observe(narrow, 16.0/9, 1.7); o.Posture != Standing || o.Height != 1.7 {
+		t.Fatalf("narrow box: %+v", o)
+	}
+	if o := Observe(wide, 16.0/9, 1.0); o.Posture != Unknown || o.Height != 0 {
+		t.Fatalf("wide box: %+v", o)
+	}
+	if o := Observe(narrow, 16.0/9, 0); o.Posture != Unknown {
+		t.Fatalf("no height calibration: %+v", o)
 	}
 }
