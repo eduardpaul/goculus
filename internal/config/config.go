@@ -1,0 +1,243 @@
+// Package config loads goculus's config.yaml (see docs/main.md, Configuration). Unknown
+// keys are errors, so a misspelled one isn't silently ignored.
+package config
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"os"
+	"slices"
+	"time"
+
+	"gopkg.in/yaml.v3"
+
+	"github.com/eduardpaul/goculus/internal/geom"
+	"github.com/eduardpaul/goculus/internal/scene"
+	"github.com/eduardpaul/goculus/internal/track"
+)
+
+// File is the whole configuration.
+type File struct {
+	Go2RTC   string            `yaml:"go2rtc"`
+	MQTT     MQTT              `yaml:"mqtt"`
+	HTTP     HTTP              `yaml:"http"`
+	Security Security          `yaml:"security"`
+	Record   Record            `yaml:"record"`
+	Detector Detector          `yaml:"detector"`
+	Track    Track             `yaml:"track"`
+	Cameras  map[string]Camera `yaml:"cameras"`
+}
+
+// MQTT is the broker connection.
+type MQTT struct {
+	URL      string `yaml:"url"`
+	User     string `yaml:"user"`
+	Password string `yaml:"password"`
+	Prefix   string `yaml:"prefix"`
+}
+
+// HTTP is the API listener.
+type HTTP struct {
+	Listen string `yaml:"listen"`
+}
+
+// Security protects the API.
+type Security struct {
+	AuthToken string `yaml:"auth_token"`
+}
+
+// Record is the rolling recording.
+type Record struct {
+	Dir     string        `yaml:"dir"`
+	Retain  time.Duration `yaml:"retain"`
+	Segment time.Duration `yaml:"segment"`
+}
+
+// Detector selects the detector plugin.
+type Detector struct {
+	Type   string   `yaml:"type"`
+	Model  string   `yaml:"model"`
+	FPS    float64  `yaml:"fps"`
+	Decode string   `yaml:"decode"` // all | keyframes
+	Batch  int      `yaml:"batch"`
+	Labels []string `yaml:"labels"`
+}
+
+// Track overrides the tracker's defaults (track.DefaultConfig).
+type Track struct {
+	MaxLost     time.Duration `yaml:"max_lost"`
+	Gate        *float64      `yaml:"gate"`
+	Occlusion   *bool         `yaml:"occlusion"`
+	MaxOccluded time.Duration `yaml:"max_occluded"`
+}
+
+// Camera is one camera: its go2rtc streams and its scene.
+type Camera struct {
+	Detect   string             `yaml:"detect"`
+	Record   string             `yaml:"record"`
+	Latency  time.Duration      `yaml:"latency"`
+	Labels   []string           `yaml:"labels"`
+	MinScore map[string]float32 `yaml:"min_score"`
+	Ignore   []Polygon          `yaml:"ignore"`
+	Ground   []GroundRef        `yaml:"ground"`
+	Motion   Motion             `yaml:"motion"`
+	Zones    map[string]Zone    `yaml:"zones"`
+	Points   map[string]Point   `yaml:"points"`
+}
+
+// XY is a point written [x, y].
+type XY [2]float64
+
+// Point converts to geom.
+func (p XY) Point() geom.Point { return geom.Point{X: p[0], Y: p[1]} }
+
+// Polygon is a list of [x, y].
+type Polygon []XY
+
+// Geom converts to geom.
+func (pg Polygon) Geom() geom.Polygon {
+	out := make(geom.Polygon, len(pg))
+	for i, p := range pg {
+		out[i] = p.Point()
+	}
+	return out
+}
+
+// GroundRef is a calibration mark: where it is on the image and on the ground (metres).
+type GroundRef struct {
+	Image  XY `yaml:"image"`
+	Ground XY `yaml:"ground"`
+}
+
+// Motion overrides the scene's motion thresholds.
+type Motion struct {
+	Still      time.Duration `yaml:"still"`
+	StillSpeed float64       `yaml:"still_speed"`
+	MoveSpeed  float64       `yaml:"move_speed"`
+}
+
+// Zone is a named polygon.
+type Zone struct {
+	Polygon    Polygon       `yaml:"polygon"`
+	Labels     []string      `yaml:"labels"`
+	Inertia    int           `yaml:"inertia"`
+	Leave      time.Duration `yaml:"leave"`
+	Stationary time.Duration `yaml:"stationary"`
+}
+
+// Point is a named spot, on the image (at) or on the ground (ground, metres).
+type Point struct {
+	At     *XY           `yaml:"at"`
+	Ground *XY           `yaml:"ground"`
+	Radius float64       `yaml:"radius"`
+	Labels []string      `yaml:"labels"`
+	Lead   time.Duration `yaml:"lead"`
+	Hold   time.Duration `yaml:"hold"`
+	Step   float64       `yaml:"step"`
+}
+
+// Load reads and checks a configuration file.
+func Load(path string) (*File, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	return Parse(b)
+}
+
+// Parse reads and checks a configuration.
+func Parse(b []byte) (*File, error) {
+	dec := yaml.NewDecoder(bytes.NewReader(b))
+	dec.KnownFields(true)
+	var f File
+	if err := dec.Decode(&f); err != nil {
+		return nil, fmt.Errorf("config: %w", err)
+	}
+	var errs []error
+	for _, name := range f.CameraNames() {
+		if _, err := scene.New(f.Cameras[name].Scene(name, 0)); err != nil {
+			errs = append(errs, fmt.Errorf("camera %s: %w", name, err))
+		}
+	}
+	if f.Track.Gate != nil && *f.Track.Gate < 0 {
+		errs = append(errs, errors.New("track: gate must be ≥ 0"))
+	}
+	if err := errors.Join(errs...); err != nil {
+		return nil, fmt.Errorf("config: %w", err)
+	}
+	return &f, nil
+}
+
+// CameraNames lists the cameras, sorted.
+func (f *File) CameraNames() []string {
+	names := make([]string, 0, len(f.Cameras))
+	for n := range f.Cameras {
+		names = append(names, n)
+	}
+	slices.Sort(names)
+	return names
+}
+
+// Tracker applies the track section to the defaults for fps.
+func (f *File) Tracker(fps float64) track.Config {
+	c := track.DefaultConfig(fps)
+	if f.Track.MaxLost > 0 {
+		c.MaxLost = f.Track.MaxLost
+	}
+	if f.Track.Gate != nil {
+		c.Gate = *f.Track.Gate
+	}
+	if f.Track.Occlusion != nil {
+		c.Occlusion = *f.Track.Occlusion
+	}
+	if f.Track.MaxOccluded > 0 {
+		c.MaxOccluded = f.Track.MaxOccluded
+	}
+	return c
+}
+
+// Scene is the camera's scene configuration; aspect is the camera's width/height (0: the
+// scene's default).
+func (c Camera) Scene(name string, aspect float64) scene.Config {
+	sc := scene.Config{
+		Cam: name, Aspect: aspect, Labels: c.Labels, MinScore: c.MinScore,
+		Motion: scene.Motion{Still: c.Motion.Still, StillSpeed: c.Motion.StillSpeed, MoveSpeed: c.Motion.MoveSpeed},
+	}
+	for _, pg := range c.Ignore {
+		sc.Ignore = append(sc.Ignore, pg.Geom())
+	}
+	for _, g := range c.Ground {
+		sc.Ground = append(sc.Ground, scene.GroundRef{Image: g.Image.Point(), Ground: g.Ground.Point()})
+	}
+	for _, n := range sortedKeys(c.Zones) {
+		z := c.Zones[n]
+		sc.Zones = append(sc.Zones, scene.ZoneConfig{
+			Name: n, Polygon: z.Polygon.Geom(), Labels: z.Labels,
+			Inertia: z.Inertia, Leave: z.Leave, Stationary: z.Stationary,
+		})
+	}
+	for _, n := range sortedKeys(c.Points) {
+		p := c.Points[n]
+		pc := scene.PointConfig{Name: n, Radius: p.Radius, Labels: p.Labels, Lead: p.Lead, Hold: p.Hold, Step: p.Step}
+		if p.At != nil {
+			pt := p.At.Point()
+			pc.At = &pt
+		}
+		if p.Ground != nil {
+			pt := p.Ground.Point()
+			pc.Ground = &pt
+		}
+		sc.Points = append(sc.Points, pc)
+	}
+	return sc
+}
+
+func sortedKeys[V any](m map[string]V) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	return keys
+}

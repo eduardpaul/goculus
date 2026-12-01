@@ -1,0 +1,75 @@
+package config
+
+import (
+	"strings"
+	"testing"
+	"time"
+)
+
+const sample = `
+go2rtc: rtsp://127.0.0.1:8554
+mqtt: {url: tcp://127.0.0.1:1883, prefix: goculus}
+detector: {type: hailo, model: /models/yolo26m.hef, fps: 5}
+track: {max_lost: 4s, gate: 9.21}
+cameras:
+  front_door:
+    detect: front_door
+    labels: [person, car]
+    zones:
+      street:
+        polygon: [[0,0.48],[1,0.45],[1,0.78],[0,0.70]]
+        labels: [car]
+        stationary: 30s
+  backyard:
+    detect: backyard
+    ground:
+      - {image: [0.08, 0.95], ground: [0, 0]}
+      - {image: [0.93, 0.96], ground: [6, 0]}
+      - {image: [0.78, 0.42], ground: [6, 9]}
+      - {image: [0.21, 0.43], ground: [0, 9]}
+    points:
+      light_1: {ground: [1, 1], radius: 2.5, lead: 1s, hold: 8s}
+      gate: {at: [0.5, 0.45], radius: 1}
+`
+
+func TestParse(t *testing.T) {
+	t.Parallel()
+	f, err := Parse([]byte(sample))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := f.CameraNames(); len(got) != 2 || got[0] != "backyard" {
+		t.Fatalf("cameras %v", got)
+	}
+	sc := f.Cameras["front_door"].Scene("front_door", 16.0/9)
+	if len(sc.Zones) != 1 || sc.Zones[0].Stationary != 30*time.Second || len(sc.Zones[0].Polygon) != 4 {
+		t.Fatalf("zones %+v", sc.Zones)
+	}
+	yard := f.Cameras["backyard"].Scene("backyard", 0)
+	if len(yard.Ground) != 4 || len(yard.Points) != 2 || yard.Points[1].Ground == nil || yard.Points[1].Hold != 8*time.Second {
+		t.Fatalf("backyard %+v", yard)
+	}
+	tc := f.Tracker(5)
+	if tc.MaxLost != 4*time.Second || tc.Gate != 9.21 || !tc.Occlusion {
+		t.Fatalf("tracker %+v", tc)
+	}
+}
+
+func TestParseErrors(t *testing.T) {
+	t.Parallel()
+	tests := map[string]string{
+		"unknown key":   "cameras: {a: {detect: x, zonez: {}}}",
+		"bad label":     "cameras: {a: {labels: [unicorn]}}",
+		"bad polygon":   "cameras: {a: {zones: {z: {polygon: [[0,0],[1,1]]}}}}",
+		"bad duration":  "track: {max_lost: soon}",
+		"ground point":  "cameras: {a: {points: {p: {ground: [1, 1], radius: 1}}}}",
+		"negative gate": "track: {gate: -1}",
+	}
+	for name, y := range tests {
+		if _, err := Parse([]byte(y)); err == nil {
+			t.Errorf("%s: accepted", name)
+		} else if !strings.Contains(err.Error(), "config") {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}

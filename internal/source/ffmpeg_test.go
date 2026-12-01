@@ -3,6 +3,8 @@ package source
 import (
 	"context"
 	"fmt"
+	"image"
+	"image/png"
 	"os"
 	"path/filepath"
 	"slices"
@@ -147,5 +149,32 @@ func TestRunStopsWithContext(t *testing.T) {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("Run didn't return after the context ended")
+	}
+}
+
+func TestSnapshot(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	img := image.NewRGBA(image.Rect(0, 0, 32, 18))
+	f, err := os.Create(filepath.Join(dir, "frame.png"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := png.Encode(f, img); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	bin := filepath.Join(dir, "ffmpeg")
+	if err := os.WriteFile(bin, []byte("#!/bin/sh\ncat "+filepath.Join(dir, "frame.png")+"\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	got, err := Snapshot(context.Background(), bin, "rtsp://u:pw@cam/x")
+	if err != nil || got.Bounds().Dx() != 32 || got.Bounds().Dy() != 18 {
+		t.Fatalf("snapshot %v, %v", got, err)
+	}
+	fail := filepath.Join(dir, "fail")
+	os.WriteFile(fail, []byte("#!/bin/sh\necho 'connection refused rtsp://u:pw@cam/x' >&2\nexit 1\n"), 0o700)
+	if _, err := Snapshot(context.Background(), fail, "rtsp://u:pw@cam/x"); err == nil || strings.Contains(err.Error(), "pw@") {
+		t.Fatalf("failing ffmpeg: %v", err)
 	}
 }

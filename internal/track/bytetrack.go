@@ -329,8 +329,7 @@ func (t *Tracker) confirmOrStart(u *update, unconfirmed []*strack, left []obs) {
 		s.Class, s.Label = d.Class, d.Label
 		s.First, s.Last, s.Hits = u.ts, u.ts, 1
 		s.State = StateTracked
-		s.Box = d.Det
-		s.Occluded = d.covered
+		s.Box = d.Det // a new track's box is the detection as it is: not occluded
 		if t.frames == 1 {
 			t.confirm(s)
 			t.refresh(s)

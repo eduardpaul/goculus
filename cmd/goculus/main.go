@@ -1,7 +1,8 @@
 // Goculus is a small NVR for a few cameras on a Raspberry Pi with a Hailo accelerator.
 //
-//	goculus bench    run detection (and tracking) on go2rtc streams, print what it sees
-//	goculus version  print the version and the detector types in this build
+//	goculus bench      run detection (and tracking) on go2rtc streams, print what it sees
+//	goculus calibrate  draw a camera's ground calibration, zones and points on a frame
+//	goculus version    print the version and the detector types in this build
 //
 // See docs/main.md.
 package main
@@ -50,6 +51,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	switch cmd, rest := args[0], args[1:]; cmd {
 	case "bench":
 		return bench(ctx, rest, stderr)
+	case "calibrate":
+		return calibrate(ctx, rest, stdout, stderr)
 	case "version":
 		fmt.Fprintf(stdout, "goculus %s, detectors: %s\n", buildVersion(), strings.Join(detect.Types(), ", "))
 		return nil
@@ -76,8 +79,9 @@ func usage(w io.Writer) {
 	fmt.Fprint(w, `usage: goculus <command> [flags]
 
 commands:
-  bench    run detection and tracking on camera streams; print tracks, stats
-  version  print the version and the detector types built in
+  bench      run detection and tracking on camera streams; print tracks, events, stats
+  calibrate  draw a camera's calibration (ground grid, marks), zones and points on a frame
+  version    print the version and the detector types built in
 
 Run "goculus <command> -h" for a command's flags.
 `)

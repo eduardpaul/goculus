@@ -30,8 +30,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/eduardpaul/goculus/internal/config"
 	"github.com/eduardpaul/goculus/internal/detect"
 	"github.com/eduardpaul/goculus/internal/dump"
+	"github.com/eduardpaul/goculus/internal/scene"
 	"github.com/eduardpaul/goculus/internal/source"
 	"github.com/eduardpaul/goculus/internal/track"
 )
@@ -43,6 +45,8 @@ func (c *camFlag) Set(v string) error { *c = append(*c, v); return nil }
 
 type benchOpts struct {
 	cams              camFlag
+	config            string
+	set               map[string]bool // flags given on the command line
 	detType, model    string
 	batch             int
 	fps, score, gate  float64
@@ -57,6 +61,7 @@ func parseBench(args []string, stderr io.Writer) (benchOpts, error) {
 	fs := flag.NewFlagSet("bench", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	fs.Var(&o.cams, "cam", "name=url, an RTSP stream or a video file (repeatable)")
+	fs.StringVar(&o.config, "config", "", "config.yaml: run the cameras' scenes (zones, points) and print their events")
 	fs.StringVar(&o.detType, "detector", "hailo", "detector type")
 	fs.StringVar(&o.model, "model", "", "model file")
 	fs.IntVar(&o.batch, "batch", 0, "frames per detector call (0: one per camera)")
@@ -74,6 +79,8 @@ func parseBench(args []string, stderr io.Writer) (benchOpts, error) {
 	if err := fs.Parse(args); err != nil {
 		return o, fmt.Errorf("%w: %w", errUsage, err)
 	}
+	o.set = map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { o.set[f.Name] = true })
 	switch {
 	case len(o.cams) == 0:
 		return o, fmt.Errorf("%w: at least one -cam name=url", errUsage)
@@ -106,7 +113,9 @@ func parseLabels(s string) (map[int]bool, error) {
 // benchCam is one camera's state in bench.
 type benchCam struct {
 	src     *source.Source
+	cfg     *config.Camera // its config section, if any
 	tracker *track.Tracker // created on the first frame (it needs the aspect)
+	scene   *scene.Scene   // likewise
 	tracks  []track.Track
 	lastSeq uint64
 	snap    snapper
@@ -116,6 +125,15 @@ func bench(ctx context.Context, args []string, stderr io.Writer) error {
 	o, err := parseBench(args, stderr)
 	if err != nil {
 		return err
+	}
+	var cfg *config.File
+	if o.config != "" {
+		if cfg, err = config.Load(o.config); err != nil {
+			return err
+		}
+		if !o.set["labels"] {
+			o.labels = configLabels(cfg)
+		}
 	}
 	keep, err := parseLabels(o.labels)
 	if err != nil {
@@ -133,8 +151,15 @@ func bench(ctx context.Context, args []string, stderr io.Writer) error {
 	lg.Printf("detector: %s (loaded in %s)", det, time.Since(t0).Round(time.Millisecond))
 
 	tcfg := track.DefaultConfig(o.fps)
-	tcfg.Gate = o.gate
-	tcfg.MaxLost = o.maxLost
+	if cfg != nil {
+		tcfg = cfg.Tracker(o.fps)
+	}
+	if o.set["gate"] || cfg == nil {
+		tcfg.Gate = o.gate
+	}
+	if o.set["maxlost"] || cfg == nil {
+		tcfg.MaxLost = o.maxLost
+	}
 	detScore := float32(o.score)
 	if o.track {
 		detScore = tcfg.Low
@@ -174,7 +199,15 @@ func bench(ctx context.Context, args []string, stderr io.Writer) error {
 		}
 		src := source.New(source.Config{Name: name, URL: url, FPS: o.fps, Size: in.Size,
 			Keyframes: o.keyframes, FFmpeg: o.ffmpg, Logger: slogger})
-		cams = append(cams, &benchCam{src: src, snap: snapper{dir: o.snap, size: in.Size, log: lg}})
+		bc := &benchCam{src: src, snap: snapper{dir: o.snap, size: in.Size, log: lg}}
+		if cfg != nil {
+			if c, ok := cfg.Cameras[name]; ok {
+				bc.cfg = &c
+			} else {
+				lg.Printf("%s: not in %s: no scene", name, o.config)
+			}
+		}
+		cams = append(cams, bc)
 		wg.Go(func() { src.Run(ctx) })
 	}
 
@@ -254,9 +287,17 @@ func (b *benchLoop) tick(ctx context.Context) error {
 func (b *benchLoop) frame(c *benchCam, f *source.Frame, raw []detect.Det) {
 	b.nFrames++
 	lb := detect.NewLetterbox(b.in.Size, f.W, f.H)
+	if c.cfg != nil && c.scene == nil {
+		sc, err := scene.New(c.cfg.Scene(f.Cam, float64(f.W)/float64(f.H)))
+		if err != nil {
+			b.lg.Printf("%s: %v", f.Cam, err)
+			c.cfg = nil
+		}
+		c.scene = sc
+	}
 	dets := make([]detect.Det, 0, len(raw))
 	for _, d := range raw {
-		if u, ok := lb.Unbox(d); ok {
+		if u, ok := lb.Unbox(d); ok && (c.scene == nil || c.scene.Keep(u)) {
 			dets = append(dets, u)
 		}
 	}
@@ -288,6 +329,18 @@ func (b *benchLoop) frame(c *benchCam, f *source.Frame, raw []detect.Det) {
 		fx, fy := e.Box.Foot()
 		b.lg.Printf("%s: - #%d %s after %s, %d hits, last foot(%.3f,%.3f)",
 			f.Cam, e.ID, e.Label, e.Last.Sub(e.First).Round(100*time.Millisecond), e.Hits, fx, fy)
+	}
+	if c.scene != nil {
+		out := c.scene.Update(f.Time, tr)
+		for _, e := range out.Events {
+			b.lg.Printf("%s: %s", f.Cam, e)
+		}
+		for _, z := range out.Zones {
+			b.lg.Printf("%s: %s", f.Cam, z)
+		}
+		for _, p := range out.Points {
+			b.lg.Printf("%s: %s", f.Cam, p)
+		}
 	}
 	var boxes []detect.Det
 	for _, tk := range tr.Tracks {
@@ -463,4 +516,24 @@ func rssMB(pid int) int {
 		}
 	}
 	return 0
+}
+
+// configLabels is every label the configured cameras follow, comma-separated ("" when a
+// camera follows all of them).
+func configLabels(cfg *config.File) string {
+	seen := map[string]bool{}
+	var labels []string
+	for _, name := range cfg.CameraNames() {
+		c := cfg.Cameras[name]
+		if c.Labels == nil {
+			return ""
+		}
+		for _, l := range c.Labels {
+			if !seen[l] {
+				seen[l] = true
+				labels = append(labels, l)
+			}
+		}
+	}
+	return strings.Join(labels, ",")
 }

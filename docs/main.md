@@ -105,8 +105,10 @@ goculus/
 │   ├── detect/             # Detector interface, Det type, letterbox, COCO labels
 │   ├── pipeline/           # batching across cameras, detector → tracker → zones
 │   ├── track/              # ByteTrack (Kalman, Hungarian, gating)
-│   ├── zones/              # polygons, foot point, inertia/leave, occupancy
-│   ├── events/             # event types, fan-out to transports
+│   ├── geom/               # polygons, homography (image ↔ ground)
+│   ├── scene/              # per camera: positions, motion, zones, points, events
+│   ├── overlay/            # drawing on frames (calibrate, snapshots, web)
+│   ├── dump/               # recorded detections (trackreplay)
 │   ├── mqtt/               # MQTT transport (events, retained state, LWT)
 │   ├── server/             # HTTP API + WebSocket events
 │   ├── web/                # embedded static page (go:embed), no build step
@@ -304,40 +306,140 @@ Known limit: an object fully hidden for longer than `max_lost` (someone walking 
 parked van) comes back with a new ID. Bridging that needs appearance re-identification,
 which is out of scope.
 
+## Scene: zones, points and events
+
+The tracker says *what* is where; the **scene** (`internal/scene`, one per camera) says
+what that means: which zone an object is in, whether it is moving or parked, how close it
+is to the places you care about, and what changed. Decisions stay outside (Node‑RED):
+goculus doesn't know you're away or which bulb is which.
+
+Two uses shaped it:
+
+- **Someone parks in the street while we're away.** "Parks" is a change of state: a car
+  that was seen *moving* stops in the street zone and stays. Cars already parked when
+  goculus starts (or restarts, which gives them new IDs) must not count.
+  → `zone.stationary` with `arrived: true`. Node‑RED checks presence and asks gocalis to
+  say something.
+- **Backyard lights follow people.** Needs continuous position and speed per person,
+  real distances (not pixels, which perspective distorts), anticipation (light the lamp
+  *ahead* of someone walking, more ahead the faster they go), and inertia (don't flicker
+  when someone stops or is briefly hidden), for one or several people at once.
+  → **points** with a `level` 0–1 and an `eta`; Node‑RED maps points to bulbs and fades
+  with the Zigbee transition time (`eta` is a good transition).
+
+### Positions: foot point, and the ground
+
+- An object's **position** is its **foot point**: the bottom centre of the box, where a
+  person, a pet or a car touches the ground. When the tracker marks a track `Occluded`,
+  the foot is estimated (see Tracking) and events say so.
+- **Ground calibration (optional, per camera):** marks on the ground with their image
+  positions and their positions in metres (`ground:`). goculus fits a homography and maps
+  every foot point to the ground plane: every object then has `ground: {x, y}` in metres,
+  and distances, radii and speeds are in metres and m/s, the same near the camera and far
+  from it. See Calibration below.
+- Without calibration, positions are image coordinates and speeds are in **box heights
+  per second** (an object's own size is a rough local scale). Fine for zones and
+  parking; points need the ground for even distances.
+
+### Calibration
+
+- **One frame for the whole site.** Choose an origin and axes once (say the corner by the
+  back door, x along the house wall, y into the garden) and calibrate every camera into
+  it. Positions from different cameras are then comparable (and can be merged later),
+  and points like lights are placed by **measuring them in the garden** (`ground: [x, y]`
+  in metres), not by clicking on an image.
+- **Marks:** 5 or more points on the ground you can see, spread over the area, no three in
+  a line: tile corners (count tiles × tile size), the corners of a lawn or patio, posts,
+  chalk marks or cones measured with a tape. Four always fit exactly, so a mismeasured
+  one can't show; with five or more the fit is least squares and a bad mark stands out.
+- **`goculus calibrate -config … -cam name=url`** grabs a frame at the camera's own size
+  and draws:
+  - an image grid (0.1 steps, labelled) to read the marks' image positions;
+  - once `ground:` is set, the **projected 1 m ground grid** (it must lie on the ground's
+    own lines: tile joints, kerbs, edges), each mark with how far off it lands in cm,
+    the zones, and each point with its radius as seen in perspective.
+
+  It prints the fit error (rms) and each mark's error, and names a mark that is off by
+  much more than the others. On a synthetic tiled lawn with one mark measured 10 cm
+  wrong, the fit error was 3.5 cm and the bad mark was named.
+- **Limits:**
+  - The ground must be one plane: steps, slopes or a raised bed bend it. Split those
+    into separate cameras/areas, or keep the marks on the plane where people walk.
+  - Wide-angle lenses bend straight lines; a homography can't, so errors grow towards
+    the image edges. Put marks where accuracy matters; lens undistortion (radial k1/k2
+    from a checkerboard) is a later option.
+  - The foot point is the bottom of the box: good for people and pets, estimated
+    (`occluded`) when the feet are hidden. Expect 10–30 cm near the camera, more far
+    away.
+
+### Motion: moving, stationary, arrived
+
+From the tracker's Kalman velocity at the foot point:
+
+- **speed** in m/s (with ground) or box heights per second (without);
+- **stationary** after `still` (default 10 s) below `still_speed` (0.15 m/s, or 0.05
+  h/s); **moving** again above `move_speed` (0.4 m/s, or 0.2 h/s). Hysteresis between the
+  two keeps a person shifting on their feet from flapping;
+- **arrived**: the object was seen moving at some point. A car standing still since
+  goculus started has `arrived: false`; a car that drove in and parked has
+  `arrived: true`.
+
 ### Zones
 
-- **Position** is the **foot point**: bottom centre of the box, normalized 0–1. That's
-  where a person or a pet stands, which is what a zone on the floor means.
-- A zone is a polygon in the same coordinates (Frigate-style coordinates copy over
-  unchanged), optionally per label.
-- An object **enters** after `inertia` consecutive frames inside, and **leaves** after
-  `leave` (seconds) outside, lost or ended. Dwell time is tracked per object.
-- `ignore` polygons per camera drop detections whose foot point falls inside (a
-  poster, a TV, a reflective window). `min_score` and `min_area` per label filter
-  noise.
-- A partly hidden object's box bottom is where the hiding object ends, not its feet. The
-  tracker corrects for that when something closer covers it (see Tracking) and marks the
-  track `Occluded`: its foot point is then estimated from the top edge and the size last
-  seen whole. Zones can treat occluded positions with more margin.
+- A polygon in image coordinates (Frigate's copy over unchanged), optionally for some
+  labels only.
+- An object **enters** after `inertia` consecutive frames with its foot inside, and
+  **leaves** after `leave` (default 3 s) outside, lost, or ended. Dwell time is kept.
+- **Stationary in a zone:** after an object has been stationary inside for
+  `stationary` (e.g. 30 s for parking), `zone.stationary` fires once for it, with
+  `arrived`.
+- **Occupancy** per zone and label, retained.
+- `ignore` polygons per camera drop detections whose foot falls inside (a poster, a TV, a
+  reflection); `min_score` per label.
 
-## Events and state
+### Points
 
-One event model, fanned out to every transport:
+A point is a named spot (a light, a gate, a door) with a `radius`: placed on the ground
+in metres (`ground: [x, y]`, measured, needs calibration) or on the image (`at: [x, y]`),
+radius in metres with calibration, else image heights:
 
-| event | when | fields |
+- each frame, for each person (or the point's labels) it computes the distance from the
+  point to the object's **current** position and to its **predicted** position `lead`
+  ahead (position + velocity × lead; walking at 1.4 m/s with lead 1 s looks 1.4 m ahead);
+- `level` = smooth falloff of the nearer of the two (1 at the point, 0 at the radius),
+  the highest over all objects (N people light N lamps);
+- `hold`: when the level drops, it is held for `hold` before following, so a lamp stays
+  on while someone stops, turns, or is hidden for a moment, and doesn't flicker at the
+  edge of the radius;
+- `eta`: seconds until the nearest approaching object reaches the point at its current
+  speed (0 if there), for the fade time;
+- published when the level changes by `step` (0.1) or crosses 0, at most at the frame
+  rate.
+
+### Events and state
+
+One event model, fanned out to every transport (MQTT, WebSocket, logs):
+
+| event | when | main fields |
 |---|---|---|
-| `object.start` | a track is confirmed | cam, id, label, score, x, y, ts |
-| `object.end` | a track ends | cam, id, label, first, last, zones visited |
-| `zone.enter` | an object enters a zone | cam, zone, id, label, x, y, ts |
-| `zone.leave` | an object leaves | cam, zone, id, label, dwell |
-| `camera.status` | recording/detection state changes | cam, recording, detecting, detail |
+| `object.start` | a track is confirmed | id, label, score, x, y, (gx, gy) |
+| `object.stationary` | an object stopped (see Motion) | id, label, arrived, x, y |
+| `object.moving` | it moves again | id, label, speed |
+| `object.end` | a track ends | id, label, duration, zones visited, arrived |
+| `zone.enter` | an object enters a zone | zone, id, label, x, y |
+| `zone.leave` | it leaves | zone, id, label, dwell |
+| `zone.stationary` | an object stood still in the zone for `stationary` | zone, id, label, arrived, still_for |
+| `camera.status` | recording/detection state changes | recording, detecting, detail |
 
-`ts` is the frame's time, so it can go straight into `/api/clip`.
+Every event has `cam`, `type`, `ts` (the frame time, usable in `/api/clip`) and
+`occluded` when the position is estimated.
 
 State, always current:
 
-- per camera: objects in view `[{id, label, score, x, y, box, zones, since}]`
-- per zone: occupancy `{person: n, cat: n, dog: n}`
+- per camera, **objects**: `[{id, label, score, x, y, gx, gy, vx, vy, speed, state,
+  arrived, zones, occluded, since}]`, every frame while anything is in view;
+- per zone, **occupancy**: `{person: n, car: n, …}`;
+- per point, **level**: `{level, eta, id}`.
 
 ### MQTT
 
@@ -345,8 +447,10 @@ State, always current:
 |---|---|---|
 | `goculus/status` | yes (LWT) | `online` / `offline` |
 | `goculus/<cam>/events` | no | the events above |
-| `goculus/<cam>/objects` | no | objects in view, on change |
+| `goculus/<cam>/objects` | no | objects in view, each frame while not empty |
+| `goculus/<cam>/labels/<label>` | no | the positions of one label, each frame while any is in view: `[{id, x, y, ground: {x, y}, speed, state}]` ("where are the cats", in metres with calibration) |
 | `goculus/<cam>/zones/<zone>` | yes | occupancy |
+| `goculus/<cam>/points/<point>` | yes | `{level, eta, id}`, on change |
 | `goculus/<cam>/status` | yes | `{recording, detecting, detail}` |
 
 ### HTTP and WebSocket
@@ -396,12 +500,34 @@ cameras:
     detect: front_door           # go2rtc stream for detection (substream)
     record: front_door_hd        # go2rtc stream for recording (main stream)
     latency: 2s
+    labels: [person, cat, dog, car]
     zones:
       porch:
-        points: [[0.135,0.818],[0.159,1],[1,1],[1,0.699],[0.338,0.693]]
+        polygon: [[0.135,0.818],[0.159,1],[1,1],[1,0.699],[0.338,0.693]]
+        labels: [person]
         inertia: 5
         leave: 5s
+      street:                    # someone parks: zone.stationary, arrived: true
+        polygon: [[0,0.48],[1,0.45],[1,0.78],[0,0.70]]
+        labels: [car]
+        stationary: 30s
     ignore: []
+
+  backyard:
+    detect: backyard
+    record: backyard_hd
+    labels: [person, cat, dog]
+    ground:                      # image point → metres on the ground (4 or more)
+      - {image: [0.08, 0.95], ground: [0, 0]}
+      - {image: [0.93, 0.96], ground: [6, 0]}
+      - {image: [0.78, 0.42], ground: [6, 9]}
+      - {image: [0.21, 0.43], ground: [0, 9]}
+    motion: {still: 10s, still_speed: 0.15, move_speed: 0.4}   # m/s with ground
+    points:                      # the four lights; level 0–1 follows people
+      light_1: {at: [0.20, 0.80], radius: 3, lead: 1s, hold: 8s, labels: [person]}
+      light_2: {at: [0.70, 0.80], radius: 3, lead: 1s, hold: 8s, labels: [person]}
+      light_3: {at: [0.30, 0.50], radius: 3, lead: 1s, hold: 8s, labels: [person]}
+      light_4: {at: [0.72, 0.50], radius: 3, lead: 1s, hold: 8s, labels: [person]}
 ```
 
 `goculus check` validates the file (streams reachable, zones inside 0–1, model loads)
@@ -438,8 +564,15 @@ under 5 % of a core for 3 cameras, since it only copies) and clip encoding.
 
 - Unit tests: letterbox, decoders (in go-hailort), tracker scenarios (walk, gap,
   low-score rescue, confirmation, expiry, crossing, class gate, passing occluder, gate,
-  occlusion from below, walking behind a car, anchoring that ends), Hungarian; to come:
-  zones, clip range selection.
+  occlusion from below, walking behind a car, anchoring that ends), Hungarian, geometry
+  (polygons, homography fit, degenerate marks), scene (parking with and without
+  `arrived`, re-parking, short stops, zone inertia and leave, ground position and speed,
+  lights following one and two people with lead, ETA and hold), config parsing; to come:
+  clip range selection.
+- Real-data check of the scene: on the 25-minute street recording, the cars parked at
+  the start were `zone.stationary` without `arrived`; the one car that drove in and
+  parked fired `zone.stationary … arrived` 30 s after stopping, and `object.moving` when
+  it drove away 4 minutes later; passing cars never counted as parked.
 - **Recorded fixtures:** `goculus` can dump every frame's detections as JSON lines;
   `tools/trackreplay` runs the tracker over them. Real sequences (a car passing parked
   ones, a person walking behind a car) become regression tests.
@@ -472,7 +605,11 @@ under 5 % of a core for 3 cameras, since it only copies) and clip encoding.
   none). `go build -tags hailo ./cmd/goculus` adds the Hailo one (needs cgo and
   libhailort).
 - `goculus bench -model … -cam name=rtsp://…` runs detection and tracking on live
-  streams; `-dump` records detections; `go run ./tools/trackreplay -in …` replays them.
+  streams; with `-config` also the cameras' scenes, printing their events; `-dump`
+  records detections; `go run ./tools/trackreplay -in … [-config …]` replays them
+  (tracker and scenes).
+- `goculus calibrate -config … -cam name=url` draws a camera's calibration, zones and
+  points on a frame (see Calibration).
 - Only one process can open a Hailo device. Stop a running goculus before `bench`.
 - When go-hailort is published (tagged), add it to `go.mod` with `require` and turn on
   the `go mod tidy` check in CI; until then `go mod tidy` fails, because the `hailo` tag
@@ -486,7 +623,9 @@ under 5 % of a core for 3 cameras, since it only copies) and clip encoding.
    plugin on go-hailort, `bench` and `trackreplay`~~ (moved from the spike,
    2026‑12‑01); config and supervise to do.
 2. ~~Settle tracker gating on recorded data~~ (gate + occlusion handling, 2026‑12‑01);
-   zones and events; MQTT and WebSocket.
+   ~~scene: zones, motion, points, ground calibration, events; config.yaml;
+   `calibrate`~~ (2026‑12‑01); next: `goculus run` with MQTT (events, objects, labels,
+   zones, points) and the WebSocket.
    Move bench's batching loop into `internal/pipeline`.
 3. Recorder, clips, keep, watchdog.
 4. HTTP API, web page, `check`. With `run --role` and `check` the CLI moves to Cobra

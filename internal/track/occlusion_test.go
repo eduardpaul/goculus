@@ -170,3 +170,18 @@ func TestAnchoringEnds(t *testing.T) {
 		}
 	}
 }
+
+// A new track is never Occluded: its box is the detection as seen, even when something
+// closer overlaps its bottom (a parked car behind the foreground car at startup).
+func TestNewTrackNotOccluded(t *testing.T) {
+	t.Parallel()
+	r := newRun(t)
+	foreground := box("car", 0.96, 0.53, 0.77, 0.57, 0.44)
+	behind := box("car", 0.85, 0.75, 0.58, 0.18, 0.15)
+	res := r.step(0, foreground, behind)
+	for _, tk := range res.Started {
+		if tk.Occluded {
+			t.Fatalf("new track %d marked occluded", tk.ID)
+		}
+	}
+}

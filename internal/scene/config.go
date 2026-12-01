@@ -1,0 +1,187 @@
+package scene
+
+import (
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/eduardpaul/goculus/internal/detect"
+	"github.com/eduardpaul/goculus/internal/geom"
+)
+
+// Config is one camera's scene. Zero fields take the defaults documented on each type.
+type Config struct {
+	Cam    string
+	Aspect float64 // camera width/height, for distances in image units (default 16/9)
+
+	// Labels the scene follows (nil: all). Detections of other classes are dropped by Keep.
+	Labels []string
+	// MinScore per label: detections below are dropped by Keep.
+	MinScore map[string]float32
+	// Ignore: detections whose foot point falls inside one of these are dropped by Keep.
+	Ignore []geom.Polygon
+
+	// Ground: image points with their positions on the ground, in metres (4 or more). With
+	// it, positions, distances and speeds are on the ground plane, in metres.
+	Ground []GroundRef
+
+	Motion Motion
+	Zones  []ZoneConfig
+	Points []PointConfig
+}
+
+// GroundRef pairs an image point with where it is on the ground (metres).
+type GroundRef struct {
+	Image, Ground geom.Point
+}
+
+// Motion sets when an object counts as moving or stationary. Speeds are in m/s with
+// ground calibration, else in box heights per second.
+type Motion struct {
+	Still      time.Duration // below StillSpeed this long → stationary (10 s)
+	StillSpeed float64       // 0.15 m/s, or 0.05 heights/s
+	MoveSpeed  float64       // above it (for 3 frames) → moving, arrived: 0.4 m/s, or 0.2 heights/s
+}
+
+// ZoneConfig is a named polygon on the image.
+type ZoneConfig struct {
+	Name    string
+	Polygon geom.Polygon
+	Labels  []string      // nil: every label the scene follows
+	Inertia int           // consecutive frames inside before entering (3)
+	Leave   time.Duration // outside, lost or gone this long before leaving (3 s)
+	// Stationary: an object that stays still inside this long fires zone.stationary
+	// (once until it moves again). 0: never.
+	Stationary time.Duration
+}
+
+// PointConfig is a named spot (a light, a gate) whose level says how close the nearest
+// object is. It is placed either on the image (At) or, with ground calibration, on the
+// ground in metres (Ground: measured in the garden, shared by every camera).
+type PointConfig struct {
+	Name   string
+	At     *geom.Point   // image position
+	Ground *geom.Point   // ground position, metres (needs Config.Ground)
+	Radius float64       // metres with ground, else image heights
+	Labels []string      // (person)
+	Lead   time.Duration // also look at where objects will be this far ahead (1 s)
+	Hold   time.Duration // keep a level this long before it drops (5 s)
+	Step   float64       // publish when the level changes by this much (0.1)
+}
+
+const (
+	defaultStill       = 10 * time.Second
+	moveFrames         = 3 // frames above MoveSpeed before moving
+	defaultInertia     = 3
+	defaultLeave       = 3 * time.Second
+	defaultLead        = time.Second
+	defaultHold        = 5 * time.Second
+	defaultStep        = 0.1
+	maxGroundRMS       = 0.5 // metres: worse than this, the ground points disagree
+	groundStillSpeed   = 0.15
+	groundMoveSpeed    = 0.4
+	imageStillSpeed    = 0.05
+	imageMoveSpeed     = 0.2
+	defaultPointLabel  = "person"
+	defaultAspectRatio = 16.0 / 9
+)
+
+// withDefaults fills zero fields and checks the configuration.
+func (c Config) withDefaults() (Config, error) {
+	var errs []error
+	if c.Aspect <= 0 {
+		c.Aspect = defaultAspectRatio
+	}
+	calibrated := len(c.Ground) > 0
+	if c.Motion.Still == 0 {
+		c.Motion.Still = defaultStill
+	}
+	if c.Motion.StillSpeed == 0 {
+		c.Motion.StillSpeed = map[bool]float64{true: groundStillSpeed, false: imageStillSpeed}[calibrated]
+	}
+	if c.Motion.MoveSpeed == 0 {
+		c.Motion.MoveSpeed = map[bool]float64{true: groundMoveSpeed, false: imageMoveSpeed}[calibrated]
+	}
+	if c.Motion.MoveSpeed <= c.Motion.StillSpeed {
+		errs = append(errs, fmt.Errorf("motion: move_speed %g must be above still_speed %g",
+			c.Motion.MoveSpeed, c.Motion.StillSpeed))
+	}
+	errs = append(errs, checkLabels("labels", c.Labels))
+	for i, pg := range c.Ignore {
+		if err := pg.Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("ignore %d: %w", i, err))
+		}
+	}
+	names := map[string]bool{}
+	for i := range c.Zones {
+		z := &c.Zones[i]
+		if z.Name == "" || names[z.Name] {
+			errs = append(errs, fmt.Errorf("zone %d: name %q missing or repeated", i, z.Name))
+		}
+		names[z.Name] = true
+		if err := z.Polygon.Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("zone %s: %w", z.Name, err))
+		}
+		errs = append(errs, checkLabels("zone "+z.Name, z.Labels))
+		z.Inertia = max(z.Inertia, 0)
+		if z.Inertia == 0 {
+			z.Inertia = defaultInertia
+		}
+		if z.Leave == 0 {
+			z.Leave = defaultLeave
+		}
+	}
+	names = map[string]bool{}
+	for i := range c.Points {
+		p := &c.Points[i]
+		if p.Name == "" || names[p.Name] {
+			errs = append(errs, fmt.Errorf("point %d: name %q missing or repeated", i, p.Name))
+		}
+		names[p.Name] = true
+		if p.Radius <= 0 {
+			errs = append(errs, fmt.Errorf("point %s: radius must be positive", p.Name))
+		}
+		switch {
+		case (p.At == nil) == (p.Ground == nil):
+			errs = append(errs, fmt.Errorf("point %s: give either at (image) or ground (metres)", p.Name))
+		case p.Ground != nil && !calibrated:
+			errs = append(errs, fmt.Errorf("point %s: ground needs the camera's ground calibration", p.Name))
+		case p.At != nil && (p.At.X < 0 || p.At.X > 1 || p.At.Y < 0 || p.At.Y > 1):
+			errs = append(errs, fmt.Errorf("point %s: at (%g, %g) is outside the image (0–1)", p.Name, p.At.X, p.At.Y))
+		}
+		if p.Labels == nil {
+			p.Labels = []string{defaultPointLabel}
+		}
+		errs = append(errs, checkLabels("point "+p.Name, p.Labels))
+		if p.Lead == 0 {
+			p.Lead = defaultLead
+		}
+		if p.Hold == 0 {
+			p.Hold = defaultHold
+		}
+		if p.Step <= 0 {
+			p.Step = defaultStep
+		}
+	}
+	return c, errors.Join(errs...)
+}
+
+func checkLabels(where string, labels []string) error {
+	for _, l := range labels {
+		if detect.ClassID(l) < 0 {
+			return fmt.Errorf("%s: unknown label %q", where, l)
+		}
+	}
+	return nil
+}
+
+func labelSet(labels []string) map[string]bool {
+	if labels == nil {
+		return nil
+	}
+	m := make(map[string]bool, len(labels))
+	for _, l := range labels {
+		m[l] = true
+	}
+	return m
+}
