@@ -64,7 +64,7 @@ func parseBench(args []string, stderr io.Writer) (benchOpts, error) {
 	fs.BoolVar(&o.keyframes, "keyframes", false, "decode only I-frames")
 	fs.Float64Var(&o.score, "score", 0.4, "minimum score to report (without -track)")
 	fs.BoolVar(&o.track, "track", true, "track objects (the detector threshold drops to the tracker's low threshold)")
-	fs.Float64Var(&o.gate, "gate", 0, "tracker position gate, chi² (0 = off)")
+	fs.Float64Var(&o.gate, "gate", track.DefaultConfig(5).Gate, "tracker position gate, chi² (0 = off)")
 	fs.DurationVar(&o.maxLost, "maxlost", 3*time.Second, "how long a lost track waits")
 	fs.StringVar(&o.labels, "labels", "person,cat,dog", "comma-separated labels (empty: all)")
 	fs.DurationVar(&o.dur, "dur", 60*time.Second, "how long to run (0: until Ctrl-C)")

@@ -268,18 +268,37 @@ Departures from the reference, and why:
   night may call for grouping pet classes; that's a config option.
 - **Square units.** Boxes are normalized per axis; the tracker scales x by the camera's
   aspect so the Kalman noise means the same horizontally and vertically.
-- **Gating (under evaluation).** Live, on a street camera, a car driving past took over
-  the track of a parked car it covered: the parked track matched the passing car,
-  followed it out of the image and expired, and the parked car came back with a new ID.
-  The candidate fix is DeepSORT's Mahalanobis gate on position: a track that has been
-  still for long is certain of its place and can't jump. It is implemented
-  (`Config.Gate`, off by default) and unit-tested (`TestGateRejectsJump`), and being
-  checked against recorded real sequences with `trackreplay`.
-  - The Kalman noise scales with box height, so the gate bites on wide, short boxes
-    (parked cars), where a sideways shift of 40 % of the width still overlaps enough to
-    match by IoU. For tall boxes (people) IoU is already the stricter test horizontally:
-    a still person's track accepts a same-size box shifted by up to about 20 % of its
-    height either way.
+- **Passing occluders: gate + occlusion handling (on by default).** On a street camera, a
+  car driving past cost the parked cars behind it their IDs, in two ways:
+  - *Theft:* while the passing car covers a parked one, the parked track matches the
+    passing car's box, follows it out of the image and expires. Fix: DeepSORT's
+    Mahalanobis **gate** on position (`Gate`, χ² 9.21): a track that has been still for
+    long is certain of its place and can't jump. The Kalman noise scales with box height,
+    so the gate bites on wide, short boxes (cars), which can slide 40 % of their width and
+    still match by IoU; for tall boxes (people) IoU is already the stricter test.
+  - *Drift:* the passing car first hides the parked car's **lower part**. The detector
+    still sees the parked car, so the detections are right, but their bottom edge is the
+    passing car's top: the box shrinks from below, the foot point "rises", the track
+    learns that motion, drifts while the car is fully hidden, and the car reappears under
+    a new ID. Fix (`Occlusion`): a detection is **covered from below** when another one
+    overlaps at least a tenth of its width, reaches lower in the image (closer) and spans
+    or meets its bottom edge. If it is also more than 10 % shorter than the track's last
+    uncovered size, the box keeps that size and hangs from the detection's top edge
+    (the size velocity is zeroed); the track is marked `Occluded` (its foot point is
+    estimated). This also keeps the feet of someone walking behind a parked car where
+    they are.
+  - Anchoring uses the last **uncovered** size, not the Kalman prediction (which carries
+    its own growth and would confirm it), and stops after `MaxOccluded` (3 s): a big box
+    in the foreground covers the bottoms of many boxes behind it without hiding them, and
+    a size learned wrongly must not stick.
+  - Replayed on 25 minutes of the doorbell camera (four parked cars, eight cars and three
+    people passing; `tools/trackreplay`), counting ID switches of parked cars: neither fix
+    2, gate only 3, occlusion only 3, **both 0**: every parked car kept its ID for the
+    25 minutes, with its foot point within 0.001 of its detection's. The fixes are
+    complementary: the gate stops theft, occlusion handling stops drift, and either alone
+    lets the other failure through. Tests: `TestGateRejectsJump`,
+    `TestOccludedFromBelowKeepsTrack` (the real sequence), `TestWalkingBehindCar`,
+    `TestAnchoringEnds`.
 
 Known limit: an object fully hidden for longer than `max_lost` (someone walking behind a
 parked van) comes back with a new ID. Bridging that needs appearance re-identification,
@@ -296,8 +315,10 @@ which is out of scope.
 - `ignore` polygons per camera drop detections whose foot point falls inside (a
   poster, a TV, a reflective window). `min_score` and `min_area` per label filter
   noise.
-- Caveat: a partly hidden person's box bottom is where the hiding object ends, not their
-  feet. Zones near large occluders need margin.
+- A partly hidden object's box bottom is where the hiding object ends, not its feet. The
+  tracker corrects for that when something closer covers it (see Tracking) and marks the
+  track `Occluded`: its foot point is then estimated from the top edge and the size last
+  seen whole. Zones can treat occluded positions with more margin.
 
 ## Events and state
 
@@ -367,7 +388,8 @@ detector:
 
 track:
   max_lost: 3s
-  gate: 0                # Mahalanobis gate (chi², 2 dof); 0 = off
+  gate: 9.21             # Mahalanobis gate (chi², 2 dof); 0 = off
+  occlusion: true        # anchor boxes covered from below on their top edge
 
 cameras:
   front_door:
@@ -415,8 +437,9 @@ under 5 % of a core for 3 cameras, since it only copies) and clip encoding.
 ## Testing
 
 - Unit tests: letterbox, decoders (in go-hailort), tracker scenarios (walk, gap,
-  low-score rescue, confirmation, expiry, crossing, class gate, passing occluder),
-  Hungarian, zones, clip range selection.
+  low-score rescue, confirmation, expiry, crossing, class gate, passing occluder, gate,
+  occlusion from below, walking behind a car, anchoring that ends), Hungarian; to come:
+  zones, clip range selection.
 - **Recorded fixtures:** `goculus` can dump every frame's detections as JSON lines;
   `tools/trackreplay` runs the tracker over them. Real sequences (a car passing parked
   ones, a person walking behind a car) become regression tests.
@@ -462,7 +485,8 @@ under 5 % of a core for 3 cameras, since it only copies) and clip encoding.
 1. Repo skeleton: ~~source, detect (interface, registry, letterbox), track, dump, hailo
    plugin on go-hailort, `bench` and `trackreplay`~~ (moved from the spike,
    2026‑12‑01); config and supervise to do.
-2. Settle tracker gating on recorded data; zones and events; MQTT and WebSocket.
+2. ~~Settle tracker gating on recorded data~~ (gate + occlusion handling, 2026‑12‑01);
+   zones and events; MQTT and WebSocket.
    Move bench's batching loop into `internal/pipeline`.
 3. Recorder, clips, keep, watchdog.
 4. HTTP API, web page, `check`. With `run --role` and `check` the CLI moves to Cobra

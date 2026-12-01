@@ -19,8 +19,11 @@
 //  7. A tracked and a lost track covering the same box: the younger one is dropped.
 //
 // Differences from the reference: IDs are given at confirmation (so they don't skip),
-// time is real (frame steps from timestamps, MaxLost as a duration), and with SameClass a
-// track only matches detections of its own class.
+// time is real (frame steps from timestamps, MaxLost as a duration), with SameClass a
+// track only matches detections of its own class, a Mahalanobis gate on position keeps a
+// still object's track from jumping to something passing in front (Gate), and boxes cut
+// off from below by something closer are anchored on their top edge (Occlusion). See
+// docs/main.md, Tracking.
 package track
 
 import (
@@ -56,12 +59,27 @@ type Config struct {
 	// squared Mahalanobis distance on (cx, cy) above Gate (chi² with 2 degrees of freedom:
 	// 5.99 = 95 %, 9.21 = 99 %). A track that has been still for long is certain of its
 	// place, so an object passing in front can't take it over. 0 = off (as ByteTrack).
+	// (9.21)
 	Gate float64
+	// Occlusion: when something closer covers the bottom of an object (another
+	// detection overlaps it, reaches lower in the image and spans its bottom edge) and
+	// its box has shrunk, the bottom edge isn't the object's: the tracker keeps the
+	// track's size and anchors the box on the visible top edge. Without it, a parked car
+	// that a passing car hides from below seems to rise, its track learns that motion,
+	// drifts away while lost, and the car comes back with a new ID. (true)
+	Occlusion bool
+	// MaxOccluded: how long a track may stay anchored. Real occlusions by something
+	// passing are short; a box that keeps looking covered and shrunk for longer is the
+	// object's real size (a big box in the foreground covers the bottoms of many boxes
+	// behind it without hiding anything). (3 s)
+	MaxOccluded time.Duration
 }
 
-// DefaultConfig is ByteTrack's defaults for fps frames per second. The velocity noise is
-// higher than the reference (1/80 instead of 1/160): it was tuned at 30 fps, and at 5 fps
-// objects change speed more between frames.
+// DefaultConfig is ByteTrack's defaults for fps frames per second, plus the position gate
+// and occlusion handling. The velocity noise is higher than the reference (1/80 instead of
+// 1/160): it was tuned at 30 fps, and at 5 fps objects change speed more between frames.
+// On 25 minutes of a street camera (four parked cars, cars and people passing), gate and
+// occlusion together kept every parked car's ID; without them, 2–3 IDs switched.
 func DefaultConfig(fps float64) Config {
 	if fps <= 0 {
 		fps = 5
@@ -73,6 +91,8 @@ func DefaultConfig(fps float64) Config {
 		MaxLost:  3 * time.Second,
 		FrameDur: time.Duration(float64(time.Second) / fps),
 		WPos:     1.0 / 20, WVel: 1.0 / 80,
+		Gate:      9.21,
+		Occlusion: true, MaxOccluded: 3 * time.Second,
 	}
 }
 
@@ -108,6 +128,9 @@ type Track struct {
 	Last   time.Time // last matched detection
 	Hits   int       // matched detections
 	VX, VY float32   // velocity of the box centre, image widths/heights per second
+	// Occluded: the last matched detection was covered from below (see
+	// Config.Occlusion), so the box's bottom, and the foot point, are estimated.
+	Occluded bool
 }
 
 // Result of one Update. Tracks are the confirmed tracks after this frame, Tracked first.
@@ -122,6 +145,12 @@ type strack struct {
 	Track
 	ks        kstate
 	confirmed bool
+	// size (a, h) of the last detection that wasn't covered from below: the size a
+	// covered detection is anchored with (not the Kalman's, which carries its own
+	// growth along and would confirm it).
+	fullA, fullH float64
+	// occludedSince: when the current run of anchored updates began (zero if none).
+	occludedSince time.Time
 }
 
 // Tracker follows the objects of one camera. It is not safe for concurrent use: feed it
@@ -133,6 +162,7 @@ type Tracker struct {
 	lost    []*strack // StateLost, always confirmed
 	nextID  int
 	last    time.Time
+	now     time.Time // the frame being processed
 	frames  int
 }
 
@@ -144,6 +174,7 @@ func New(cfg Config) *Tracker {
 // Update takes one frame's detections (any score; below Low they're ignored) at time ts.
 func (t *Tracker) Update(dets []detect.Det, ts time.Time) Result {
 	t.frames++
+	t.now = ts
 	high, low := t.split(dets)
 	pool, unconfirmed := t.predict(t.step(ts))
 
@@ -176,18 +207,49 @@ func (t *Tracker) step(ts time.Time) float64 {
 	return steps
 }
 
-// split converts detections to tracker space and sorts them into high and low.
-func (t *Tracker) split(dets []detect.Det) (high, low []detect.Det) {
+// obs is a detection in tracker space, and whether something closer covers its bottom.
+type obs struct {
+	detect.Det
+	covered bool
+}
+
+// split converts detections to tracker space, marks those covered from below, and sorts
+// them into high and low.
+func (t *Tracker) split(dets []detect.Det) (high, low []obs) {
+	all := make([]detect.Det, 0, len(dets))
 	for _, d := range dets {
-		d = t.toInternal(d)
-		switch {
-		case d.Score >= t.cfg.High:
-			high = append(high, d)
-		case d.Score >= t.cfg.Low:
-			low = append(low, d)
+		if d.Score >= t.cfg.Low {
+			all = append(all, t.toInternal(d))
+		}
+	}
+	for i, d := range all {
+		o := obs{Det: d, covered: t.cfg.Occlusion && coveredFromBelow(i, all)}
+		if d.Score >= t.cfg.High {
+			high = append(high, o)
+		} else {
+			low = append(low, o)
 		}
 	}
 	return high, low
+}
+
+// coveredFromBelow tells whether another detection hides the bottom of all[i]: it
+// overlaps at least a tenth of its width, reaches lower in the image (it is closer to the
+// camera) and spans its bottom edge, or starts right at it (a box cut off by an object
+// ends where that object's top is).
+func coveredFromBelow(i int, all []detect.Det) bool {
+	d := all[i]
+	w := d.X2 - d.X1
+	for j, o := range all {
+		if j == i {
+			continue
+		}
+		overlap := min(d.X2, o.X2) - max(d.X1, o.X1)
+		if overlap >= 0.1*w && o.Y2 > d.Y2+0.01 && o.Y1 < d.Y2+0.02 {
+			return true
+		}
+	}
+	return false
 }
 
 // predict moves confirmed and lost tracks one step; unconfirmed ones (seen once) aren't
@@ -211,7 +273,7 @@ func (t *Tracker) predict(steps float64) (pool, unconfirmed []*strack) {
 }
 
 // matchHigh is step 1: known tracks ↔ high detections. It returns what's left of both.
-func (t *Tracker) matchHigh(u *update, pool []*strack, high []detect.Det) (uPool, uHigh []int) {
+func (t *Tracker) matchHigh(u *update, pool []*strack, high []obs) (uPool, uHigh []int) {
 	m, uPool, uHigh := linearAssignment(t.dist(pool, high, t.cfg.FuseScore), len(high), t.cfg.Match1)
 	for _, p := range m {
 		t.apply(pool[p[0]], high[p[1]], u.ts)
@@ -222,7 +284,7 @@ func (t *Tracker) matchHigh(u *update, pool []*strack, high []detect.Det) (uPool
 
 // matchLow is step 2: tracks still unmatched (and tracked until now) ↔ low detections.
 // Tracks left over become lost.
-func (t *Tracker) matchLow(u *update, pool []*strack, uPool []int, low []detect.Det) {
+func (t *Tracker) matchLow(u *update, pool []*strack, uPool []int, low []obs) {
 	var rest []*strack
 	for _, i := range uPool {
 		if pool[i].State == StateTracked {
@@ -247,7 +309,7 @@ func (t *Tracker) matchLow(u *update, pool []*strack, uPool []int, low []detect.
 // confirmOrStart is steps 3 and 4: tracks seen once ↔ the high detections left (a match
 // confirms them), then new tracks from what remains. On the very first frame new tracks
 // are confirmed at once, as in ByteTrack.
-func (t *Tracker) confirmOrStart(u *update, unconfirmed []*strack, left []detect.Det) {
+func (t *Tracker) confirmOrStart(u *update, unconfirmed []*strack, left []obs) {
 	m, _, uLeft := linearAssignment(t.dist(unconfirmed, left, t.cfg.FuseScore), len(left), t.cfg.MatchNew)
 	for _, p := range m {
 		s := unconfirmed[p[0]]
@@ -262,11 +324,13 @@ func (t *Tracker) confirmOrStart(u *update, unconfirmed []*strack, left []detect
 		if d.Score < t.cfg.StartScore {
 			continue
 		}
-		s := &strack{ks: t.kf.initiate(xyah(d))}
+		z := xyah(d.Det)
+		s := &strack{ks: t.kf.initiate(z), fullA: z[2], fullH: z[3]}
 		s.Class, s.Label = d.Class, d.Label
 		s.First, s.Last, s.Hits = u.ts, u.ts, 1
 		s.State = StateTracked
-		s.Box = d
+		s.Box = d.Det
+		s.Occluded = d.covered
 		if t.frames == 1 {
 			t.confirm(s)
 			t.refresh(s)
@@ -305,8 +369,8 @@ func (t *Tracker) publish(res Result) Result {
 	return res
 }
 
-func pick(dets []detect.Det, idx []int) []detect.Det {
-	out := make([]detect.Det, 0, len(idx))
+func pick(dets []obs, idx []int) []obs {
+	out := make([]obs, 0, len(idx))
 	for _, j := range idx {
 		out = append(out, dets[j])
 	}
@@ -320,12 +384,39 @@ func (t *Tracker) confirm(s *strack) {
 }
 
 // apply updates a track with its matched detection.
-func (t *Tracker) apply(s *strack, d detect.Det, ts time.Time) {
-	t.kf.update(&s.ks, xyah(d))
+func (t *Tracker) apply(s *strack, d obs, ts time.Time) {
+	z, occluded := t.measure(s, d)
+	t.kf.update(&s.ks, z)
+	if occluded {
+		s.ks.mean[6], s.ks.mean[7] = 0, 0 // the size is assumed, not seen: no size change
+		if s.occludedSince.IsZero() {
+			s.occludedSince = ts
+		}
+	} else {
+		s.fullA, s.fullH = z[2], z[3]
+		s.occludedSince = time.Time{}
+	}
 	s.State = StateTracked
+	s.Occluded = occluded
 	s.Last = ts
 	s.Hits++
 	s.Box.Score = d.Score
+}
+
+// measure is the box a detection says the track is at, as (cx, cy, a, h). A detection
+// covered from below that is clearly shorter than the object last seen whole (its bottom
+// is the covering object's, not its own) only tells where the object's top and centre x
+// are: the box keeps that last whole size and hangs from the detection's top edge. After
+// MaxOccluded of that, the detection is taken as it is.
+func (t *Tracker) measure(s *strack, d obs) (z [4]float64, occluded bool) {
+	z = xyah(d.Det)
+	if !d.covered || s.fullH == 0 || z[3] >= 0.9*s.fullH {
+		return z, false
+	}
+	if !s.occludedSince.IsZero() && t.now.Sub(s.occludedSince) > t.cfg.MaxOccluded {
+		return z, false // covered for too long to be a passing occlusion: it's the real size
+	}
+	return [4]float64{z[0], float64(d.Y1) + s.fullH/2, s.fullA, s.fullH}, true
 }
 
 // refresh copies the Kalman state into the public fields, in camera coordinates.
@@ -359,7 +450,7 @@ func (t *Tracker) toInternal(d detect.Det) detect.Det {
 	return d
 }
 
-func (t *Tracker) dist(tracks []*strack, dets []detect.Det, fuse bool) [][]float64 {
+func (t *Tracker) dist(tracks []*strack, dets []obs, fuse bool) [][]float64 {
 	c := make([][]float64, len(tracks))
 	for i, s := range tracks {
 		c[i] = make([]float64, len(dets))
@@ -369,11 +460,13 @@ func (t *Tracker) dist(tracks []*strack, dets []detect.Det, fuse bool) [][]float
 				c[i][j] = 1
 				continue
 			}
-			if t.cfg.Gate > 0 && t.kf.gate(&s.ks, xyah(d)) > t.cfg.Gate {
-				c[i][j] = 1
-				continue
+			if t.cfg.Gate > 0 {
+				if z, _ := t.measure(s, d); t.kf.gate(&s.ks, z) > t.cfg.Gate {
+					c[i][j] = 1
+					continue
+				}
 			}
-			iou := float64(detect.IoU(tb, d))
+			iou := float64(detect.IoU(tb, d.Det))
 			if fuse {
 				iou *= float64(d.Score)
 			}

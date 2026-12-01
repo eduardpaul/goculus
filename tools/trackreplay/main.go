@@ -1,7 +1,7 @@
 // Trackreplay runs the tracker over detections recorded by `goculus bench -dump`, so
 // tracker changes can be tried on real sequences without the cameras or the detector.
 //
-//	go run ./tools/trackreplay -in dets.jsonl [-gate 9.21] [-from 11:38:20 -to 11:38:35 -v]
+//	go run ./tools/trackreplay -in dets.jsonl [-gate 0 -occlusion=false] [-from 11:38:20 -to 11:38:35 -v]
 package main
 
 import (
@@ -22,6 +22,7 @@ type opts struct {
 	fps, gate    float64
 	verbose      bool
 	aspect       bool
+	occlusion    bool
 	maxLost      time.Duration
 }
 
@@ -32,8 +33,9 @@ func main() {
 	flag.StringVar(&o.from, "from", "", "with -v, print frames from this time (15:04:05)")
 	flag.StringVar(&o.to, "to", "", "with -v, print frames up to this time")
 	flag.BoolVar(&o.verbose, "v", false, "print every frame in [from, to]: detections and tracks")
-	flag.Float64Var(&o.gate, "gate", 0, "Config.Gate (chi² on position; 0 = off)")
+	flag.Float64Var(&o.gate, "gate", track.DefaultConfig(5).Gate, "Config.Gate (chi² on position; 0 = off)")
 	flag.BoolVar(&o.aspect, "aspect", true, "set Config.Aspect from the frame size")
+	flag.BoolVar(&o.occlusion, "occlusion", true, "Config.Occlusion (anchor boxes covered from below on their top)")
 	flag.DurationVar(&o.maxLost, "maxlost", 3*time.Second, "Config.MaxLost")
 	flag.Parse()
 	if err := run(o, os.Stdout); err != nil {
@@ -57,6 +59,7 @@ func run(o opts, w io.Writer) error {
 			cfg := track.DefaultConfig(o.fps)
 			cfg.Gate = o.gate
 			cfg.MaxLost = o.maxLost
+			cfg.Occlusion = o.occlusion
 			if o.aspect && fr.H > 0 {
 				cfg.Aspect = float64(fr.W) / float64(fr.H)
 			}
