@@ -1,0 +1,433 @@
+// Package track gives detections stable IDs across frames (ByteTrack).
+//
+// The detector answers "what is in this frame"; it has no memory. The tracker links each
+// frame's detections to the objects already known, so a person keeps the same ID while
+// they walk through the image, survives a frame or two where the detector misses them,
+// and only counts as gone after MaxLost.
+//
+// ByteTrack (Zhang et al., 2022), as in the reference implementation and Ultralytics:
+//  1. Predict every known track one step with its Kalman filter.
+//  2. Match tracks to high-score detections (≥ High) by IoU, fused with the score.
+//  3. Match the tracks still unmatched to the low-score detections (Low–High) by IoU. A
+//     half-hidden person scores low; this keeps their track instead of losing it. Low
+//     detections never start tracks.
+//  4. Tracks still unmatched become lost; lost tracks older than MaxLost end.
+//  5. Leftover high detections match tracks seen only once (unconfirmed). A match
+//     confirms the track; it gets its ID and a Started event. Unmatched unconfirmed tracks
+//     are dropped silently (a one-frame false positive never gets an ID).
+//  6. Leftover high detections with score ≥ StartScore start unconfirmed tracks.
+//  7. A tracked and a lost track covering the same box: the younger one is dropped.
+//
+// Differences from the reference: IDs are given at confirmation (so they don't skip),
+// time is real (frame steps from timestamps, MaxLost as a duration), and with SameClass a
+// track only matches detections of its own class.
+package track
+
+import (
+	"time"
+
+	"github.com/eduardpaul/goculus/internal/detect"
+)
+
+// Config tunes the tracker; DefaultConfig gives ByteTrack's values.
+type Config struct {
+	High       float32 // detections at or above this are "high" (0.5)
+	Low        float32 // below this they are ignored (0.1)
+	StartScore float32 // a high detection starts a track at or above this (0.6)
+
+	// Matching limits, as IoU distance (1 − IoU, fused with the score where noted).
+	Match1   float64 // tracks ↔ high detections, fused (0.8)
+	Match2   float64 // remaining tracks ↔ low detections (0.5)
+	MatchNew float64 // unconfirmed ↔ remaining high detections, fused (0.7)
+	Dup      float64 // Tracked vs Lost duplicates (0.15)
+
+	FuseScore bool          // distance = 1 − IoU·score in Match1/MatchNew (true)
+	SameClass bool          // a track only matches its own class (true)
+	MaxLost   time.Duration // how long a Lost track waits to be found again (3 s)
+	FrameDur  time.Duration // nominal time between frames (1/fps): the Kalman step
+
+	WPos, WVel float64 // Kalman noise weights (1/20, 1/80)
+
+	// Aspect is the camera's width/height. Boxes come normalized (x in widths, y in
+	// heights); the tracker works with x scaled by Aspect so both axes share one unit and
+	// the Kalman noise (relative to the box height) means the same in x and y. 0 = 1.
+	Aspect float64
+	// Gate rejects a match whose box centre is too far from the track's prediction:
+	// squared Mahalanobis distance on (cx, cy) above Gate (chi² with 2 degrees of freedom:
+	// 5.99 = 95 %, 9.21 = 99 %). A track that has been still for long is certain of its
+	// place, so an object passing in front can't take it over. 0 = off (as ByteTrack).
+	Gate float64
+}
+
+// DefaultConfig is ByteTrack's defaults for fps frames per second. The velocity noise is
+// higher than the reference (1/80 instead of 1/160): it was tuned at 30 fps, and at 5 fps
+// objects change speed more between frames.
+func DefaultConfig(fps float64) Config {
+	if fps <= 0 {
+		fps = 5
+	}
+	return Config{
+		High: 0.5, Low: 0.1, StartScore: 0.6,
+		Match1: 0.8, Match2: 0.5, MatchNew: 0.7, Dup: 0.15,
+		FuseScore: true, SameClass: true,
+		MaxLost:  3 * time.Second,
+		FrameDur: time.Duration(float64(time.Second) / fps),
+		WPos:     1.0 / 20, WVel: 1.0 / 80,
+	}
+}
+
+// State is where a track stands after the latest frame.
+type State int
+
+const (
+	StateUnknown State = iota // zero value; never in a Result
+	StateTracked              // matched in the latest frame
+	StateLost                 // not matched lately; its box is the Kalman prediction
+)
+
+func (s State) String() string {
+	switch s {
+	case StateTracked:
+		return "tracked"
+	case StateLost:
+		return "lost"
+	default:
+		return "unknown"
+	}
+}
+
+// Track is one object. Box is the Kalman-smoothed box (normalized camera coordinates);
+// Box.Score is the score of the last matched detection.
+type Track struct {
+	ID     int
+	Class  int
+	Label  string
+	Box    detect.Det
+	State  State
+	First  time.Time // first detection
+	Last   time.Time // last matched detection
+	Hits   int       // matched detections
+	VX, VY float32   // velocity of the box centre, image widths/heights per second
+}
+
+// Result of one Update. Tracks are the confirmed tracks after this frame, Tracked first.
+// Started are tracks confirmed in this frame; Ended are tracks that expired in it.
+type Result struct {
+	Tracks  []Track
+	Started []Track
+	Ended   []Track
+}
+
+type strack struct {
+	Track
+	ks        kstate
+	confirmed bool
+}
+
+// Tracker follows the objects of one camera. It is not safe for concurrent use: feed it
+// one camera's frames, in order, from one goroutine.
+type Tracker struct {
+	cfg     Config
+	kf      kalman
+	tracked []*strack // StateTracked, confirmed or not
+	lost    []*strack // StateLost, always confirmed
+	nextID  int
+	last    time.Time
+	frames  int
+}
+
+// New makes a tracker; IDs start at 1.
+func New(cfg Config) *Tracker {
+	return &Tracker{cfg: cfg, kf: kalman{wPos: cfg.WPos, wVel: cfg.WVel}, nextID: 1}
+}
+
+// Update takes one frame's detections (any score; below Low they're ignored) at time ts.
+func (t *Tracker) Update(dets []detect.Det, ts time.Time) Result {
+	t.frames++
+	high, low := t.split(dets)
+	pool, unconfirmed := t.predict(t.step(ts))
+
+	u := update{ts: ts}
+	uPool, uHigh := t.matchHigh(&u, pool, high)
+	t.matchLow(&u, pool, uPool, low)
+	t.confirmOrStart(&u, unconfirmed, pick(high, uHigh))
+	t.expire(&u)
+	u.tracked, u.lost = t.dedup(u.tracked, u.lost)
+	t.tracked, t.lost = u.tracked, u.lost
+	return t.publish(u.res)
+}
+
+// update is what one Update builds before it replaces the tracker's lists.
+type update struct {
+	ts      time.Time
+	res     Result
+	tracked []*strack
+	lost    []*strack
+}
+
+// step is how many nominal frames passed since the last Update (1 on the first).
+func (t *Tracker) step(ts time.Time) float64 {
+	steps := 1.0
+	if !t.last.IsZero() && t.cfg.FrameDur > 0 {
+		steps = ts.Sub(t.last).Seconds() / t.cfg.FrameDur.Seconds()
+		steps = min(max(steps, 0), 100)
+	}
+	t.last = ts
+	return steps
+}
+
+// split converts detections to tracker space and sorts them into high and low.
+func (t *Tracker) split(dets []detect.Det) (high, low []detect.Det) {
+	for _, d := range dets {
+		d = t.toInternal(d)
+		switch {
+		case d.Score >= t.cfg.High:
+			high = append(high, d)
+		case d.Score >= t.cfg.Low:
+			low = append(low, d)
+		}
+	}
+	return high, low
+}
+
+// predict moves confirmed and lost tracks one step; unconfirmed ones (seen once) aren't
+// predicted, as in ByteTrack.
+func (t *Tracker) predict(steps float64) (pool, unconfirmed []*strack) {
+	for _, s := range t.tracked {
+		if s.confirmed {
+			pool = append(pool, s)
+		} else {
+			unconfirmed = append(unconfirmed, s)
+		}
+	}
+	pool = append(pool, t.lost...)
+	for _, s := range pool {
+		if s.State != StateTracked {
+			s.ks.mean[7] = 0 // a lost box keeps its size
+		}
+		t.kf.predict(&s.ks, steps)
+	}
+	return pool, unconfirmed
+}
+
+// matchHigh is step 1: known tracks ↔ high detections. It returns what's left of both.
+func (t *Tracker) matchHigh(u *update, pool []*strack, high []detect.Det) (uPool, uHigh []int) {
+	m, uPool, uHigh := linearAssignment(t.dist(pool, high, t.cfg.FuseScore), len(high), t.cfg.Match1)
+	for _, p := range m {
+		t.apply(pool[p[0]], high[p[1]], u.ts)
+		u.tracked = append(u.tracked, pool[p[0]])
+	}
+	return uPool, uHigh
+}
+
+// matchLow is step 2: tracks still unmatched (and tracked until now) ↔ low detections.
+// Tracks left over become lost.
+func (t *Tracker) matchLow(u *update, pool []*strack, uPool []int, low []detect.Det) {
+	var rest []*strack
+	for _, i := range uPool {
+		if pool[i].State == StateTracked {
+			rest = append(rest, pool[i])
+		}
+	}
+	m, uRest, _ := linearAssignment(t.dist(rest, low, false), len(low), t.cfg.Match2)
+	for _, p := range m {
+		t.apply(rest[p[0]], low[p[1]], u.ts)
+		u.tracked = append(u.tracked, rest[p[0]])
+	}
+	for _, i := range uRest {
+		rest[i].State = StateLost
+	}
+	for _, i := range uPool {
+		if s := pool[i]; s.State == StateLost {
+			u.lost = append(u.lost, s)
+		}
+	}
+}
+
+// confirmOrStart is steps 3 and 4: tracks seen once ↔ the high detections left (a match
+// confirms them), then new tracks from what remains. On the very first frame new tracks
+// are confirmed at once, as in ByteTrack.
+func (t *Tracker) confirmOrStart(u *update, unconfirmed []*strack, left []detect.Det) {
+	m, _, uLeft := linearAssignment(t.dist(unconfirmed, left, t.cfg.FuseScore), len(left), t.cfg.MatchNew)
+	for _, p := range m {
+		s := unconfirmed[p[0]]
+		t.apply(s, left[p[1]], u.ts)
+		t.confirm(s)
+		t.refresh(s)
+		u.res.Started = append(u.res.Started, s.Track)
+		u.tracked = append(u.tracked, s)
+	}
+	for _, j := range uLeft {
+		d := left[j]
+		if d.Score < t.cfg.StartScore {
+			continue
+		}
+		s := &strack{ks: t.kf.initiate(xyah(d))}
+		s.Class, s.Label = d.Class, d.Label
+		s.First, s.Last, s.Hits = u.ts, u.ts, 1
+		s.State = StateTracked
+		s.Box = d
+		if t.frames == 1 {
+			t.confirm(s)
+			t.refresh(s)
+			u.res.Started = append(u.res.Started, s.Track)
+		}
+		u.tracked = append(u.tracked, s)
+	}
+}
+
+// expire is step 5: lost tracks older than MaxLost end.
+func (t *Tracker) expire(u *update) {
+	kept := u.lost[:0]
+	for _, s := range u.lost {
+		if u.ts.Sub(s.Last) > t.cfg.MaxLost {
+			t.refresh(s)
+			u.res.Ended = append(u.res.Ended, s.Track)
+			continue
+		}
+		kept = append(kept, s)
+	}
+	u.lost = kept
+}
+
+// publish fills res.Tracks with the confirmed tracks, tracked first.
+func (t *Tracker) publish(res Result) Result {
+	for _, s := range t.tracked {
+		if s.confirmed {
+			t.refresh(s)
+			res.Tracks = append(res.Tracks, s.Track)
+		}
+	}
+	for _, s := range t.lost {
+		t.refresh(s)
+		res.Tracks = append(res.Tracks, s.Track)
+	}
+	return res
+}
+
+func pick(dets []detect.Det, idx []int) []detect.Det {
+	out := make([]detect.Det, 0, len(idx))
+	for _, j := range idx {
+		out = append(out, dets[j])
+	}
+	return out
+}
+
+func (t *Tracker) confirm(s *strack) {
+	s.confirmed = true
+	s.ID = t.nextID
+	t.nextID++
+}
+
+// apply updates a track with its matched detection.
+func (t *Tracker) apply(s *strack, d detect.Det, ts time.Time) {
+	t.kf.update(&s.ks, xyah(d))
+	s.State = StateTracked
+	s.Last = ts
+	s.Hits++
+	s.Box.Score = d.Score
+}
+
+// refresh copies the Kalman state into the public fields, in camera coordinates.
+func (t *Tracker) refresh(s *strack) {
+	cx, cy, a, h := s.ks.mean[0], s.ks.mean[1], s.ks.mean[2], s.ks.mean[3]
+	w := a * h
+	asp := t.aspect()
+	score := s.Box.Score
+	s.Box = detect.Det{
+		Class: s.Class, Label: s.Label, Score: score,
+		X1: float32((cx - w/2) / asp), Y1: float32(cy - h/2), X2: float32((cx + w/2) / asp), Y2: float32(cy + h/2),
+	}
+	if fd := t.cfg.FrameDur.Seconds(); fd > 0 {
+		s.VX = float32(s.ks.mean[4] / fd / asp)
+		s.VY = float32(s.ks.mean[5] / fd)
+	}
+}
+
+func (t *Tracker) aspect() float64 {
+	if t.cfg.Aspect > 0 {
+		return t.cfg.Aspect
+	}
+	return 1
+}
+
+// toInternal scales x by Aspect (see Config.Aspect).
+func (t *Tracker) toInternal(d detect.Det) detect.Det {
+	a := float32(t.aspect())
+	d.X1 *= a
+	d.X2 *= a
+	return d
+}
+
+func (t *Tracker) dist(tracks []*strack, dets []detect.Det, fuse bool) [][]float64 {
+	c := make([][]float64, len(tracks))
+	for i, s := range tracks {
+		c[i] = make([]float64, len(dets))
+		tb := kBox(s)
+		for j, d := range dets {
+			if t.cfg.SameClass && s.Class != d.Class {
+				c[i][j] = 1
+				continue
+			}
+			if t.cfg.Gate > 0 && t.kf.gate(&s.ks, xyah(d)) > t.cfg.Gate {
+				c[i][j] = 1
+				continue
+			}
+			iou := float64(detect.IoU(tb, d))
+			if fuse {
+				iou *= float64(d.Score)
+			}
+			c[i][j] = 1 - iou
+		}
+	}
+	return c
+}
+
+func (t *Tracker) dedup(tracked, lost []*strack) ([]*strack, []*strack) {
+	dropT := map[*strack]bool{}
+	dropL := map[*strack]bool{}
+	for _, a := range tracked {
+		if !a.confirmed {
+			continue
+		}
+		for _, b := range lost {
+			if t.cfg.SameClass && a.Class != b.Class {
+				continue
+			}
+			if 1-float64(detect.IoU(kBox(a), kBox(b))) < t.cfg.Dup {
+				if a.Last.Sub(a.First) >= b.Last.Sub(b.First) {
+					dropL[b] = true
+				} else {
+					dropT[a] = true
+				}
+			}
+		}
+	}
+	var nt, nl []*strack
+	for _, s := range tracked {
+		if !dropT[s] {
+			nt = append(nt, s)
+		}
+	}
+	for _, s := range lost {
+		if !dropL[s] {
+			nl = append(nl, s)
+		}
+	}
+	return nt, nl
+}
+
+func kBox(s *strack) detect.Det {
+	cx, cy, a, h := s.ks.mean[0], s.ks.mean[1], s.ks.mean[2], s.ks.mean[3]
+	w := a * h
+	return detect.Det{X1: float32(cx - w/2), Y1: float32(cy - h/2), X2: float32(cx + w/2), Y2: float32(cy + h/2)}
+}
+
+func xyah(d detect.Det) [4]float64 {
+	w := float64(d.X2 - d.X1)
+	h := float64(d.Y2 - d.Y1)
+	if h < 1e-6 {
+		h = 1e-6
+	}
+	return [4]float64{float64(d.X1) + w/2, float64(d.Y1) + h/2, w / h, h}
+}

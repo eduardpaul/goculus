@@ -1,0 +1,482 @@
+# goculus: design
+
+**A small NVR for a few cameras on a Raspberry Pi 5 with a Hailo accelerator.** It keeps
+a rolling recording of every camera, cuts clips from it on demand, finds people and
+pets, follows them across frames, knows which zone they are in, and tells your
+automation (MQTT, WebSocket, Node‑RED) when something happens.
+
+Cameras come from **go2rtc**, which handles the camera protocols, restreaming,
+WebRTC and HomeKit. goculus reads go2rtc's RTSP restreams and does the rest.
+
+Status: early. Detection (Hailo‑8), tracking and `goculus bench` work on a Pi 5 (numbers
+below); the recorder, zones, events and API are designed but not built.
+
+## What it is and isn't
+
+It is:
+
+- **Continuous recording** of every camera into a rolling buffer (default 12 h), with no
+  re-encoding, so it costs almost no CPU.
+- **Clips on demand:** "from 5 s before the doorbell press to 10 s after", either as a
+  small silent MP4 for chat apps or in original quality with audio. Ranges can be
+  **kept** outside the rolling buffer.
+- **Detection** of people and pets (COCO person/cat/dog by default) with a pluggable
+  detector. The first one is the Hailo‑8.
+- **Tracking:** every object gets an ID that lasts while it is in view, with its
+  position (where it stands), its speed, and how long it has been there.
+- **Zones:** polygons per camera, with enter/leave events and live occupancy.
+- **Events out** on MQTT and a WebSocket, plus an HTTP API, a minimal web page, and
+  Node‑RED nodes.
+
+It isn't:
+
+- **A Frigate replacement.** There's no review timeline, object database, face or plate
+  recognition, semantic search, or audio detection. Decisions ("send this clip to
+  Telegram", "turn the light on") live in your automation, not here.
+- **A camera gateway.** go2rtc does that.
+- **A multi-node or cloud system.** One machine, a handful of cameras (designed for
+  about 3–6).
+
+## Shape
+
+One Go binary, one `config.yaml`, in the same style as
+[gocalis](https://github.com/eduardpaul/gocalis): small internal packages behind
+interfaces, plugins compiled in and switched on from the config, an HTTP + WebSocket
+control plane, MQTT, embedded web assets, and a Node‑RED package.
+
+```
+                         go2rtc (RTSP restreams)
+              ┌─────────────────┴───────────────────┐
+     <cam> main stream                       <cam> substream
+              │                                     │
+   ┌──────────▼──────────┐            ┌─────────────▼──────────────┐
+   │ recorder            │            │ frame source (per camera)  │
+   │ ffmpeg -c copy      │            │ ffmpeg: decode, fps, scale,│
+   │ 10 s .ts segments   │            │ letterbox → raw RGB pipe   │
+   │ rolling 12 h, keep  │            └─────────────┬──────────────┘
+   └──────────┬──────────┘                          │ latest frame per camera
+              │                       ┌─────────────▼──────────────┐
+   ┌──────────▼──────────┐            │ batcher: one frame per     │
+   │ clips               │            │ camera per tick            │
+   │ /clip  /keep        │            └─────────────┬──────────────┘
+   └──────────┬──────────┘            ┌─────────────▼──────────────┐
+              │                       │ detector plugin            │
+              │                       │ (hailo: go-hailort)        │
+              │                       └─────────────┬──────────────┘
+              │                                     │ boxes per frame
+              │                       ┌─────────────▼──────────────┐
+              │                       │ tracker (ByteTrack + gate) │
+              │                       │ → zones → events           │
+              │                       └─────────────┬──────────────┘
+              │                                     │
+   ┌──────────▼─────────────────────────────────────▼───────────┐
+   │ control plane: HTTP API · WebSocket events · MQTT · web    │
+   └────────────────────────────────────────────────────────────┘
+```
+
+### Process model and isolation
+
+The recorder is the part that must not stop. Detection runs native code (libhailort)
+that can fail on its own.
+
+- Each camera's recorder and each frame source is its **own ffmpeg process**,
+  supervised by goculus with restart and backoff. A camera dropping, or ffmpeg
+  crashing, affects only that camera's process.
+- The detector runs in goculus's process. A detector **error** restarts the detection
+  pipeline, while recording continues. A detector **crash** (a segfault in native code)
+  would take the whole process down, so:
+- **Roles.** The same binary runs as `goculus run` (everything) or as
+  `goculus run --role record` / `--role detect`. A deployment that wants hard isolation
+  runs two containers from one image. Both roles read the same config. The clip API
+  lives in the record role; events and zones in the detect role. Home setups can start
+  with one process.
+
+### Packages
+
+```
+goculus/
+├── cmd/goculus/            # CLI: run [--role], check (validate config), version, bench
+├── internal/
+│   ├── config/             # config.yaml: load, defaults, validation, reload
+│   ├── supervise/          # run/restart child processes and loops with backoff
+│   ├── source/             # frame source: ffmpeg → raw RGB frames, latest-frame slot
+│   ├── recorder/           # segment writer per camera, purge, watchdog
+│   ├── clip/               # cut and encode clips from segments; keep
+│   ├── detect/             # Detector interface, Det type, letterbox, COCO labels
+│   ├── pipeline/           # batching across cameras, detector → tracker → zones
+│   ├── track/              # ByteTrack (Kalman, Hungarian, gating)
+│   ├── zones/              # polygons, foot point, inertia/leave, occupancy
+│   ├── events/             # event types, fan-out to transports
+│   ├── mqtt/               # MQTT transport (events, retained state, LWT)
+│   ├── server/             # HTTP API + WebSocket events
+│   ├── web/                # embedded static page (go:embed), no build step
+│   └── plugin/             # plugin registry (as in gocalis)
+├── plugins/
+│   └── hailo/              # detector plugin, //go:build hailo, uses go-hailort
+├── node-red-contrib-goculus/
+├── tools/
+│   └── trackreplay/        # run the tracker over recorded detections
+├── scripts/
+│   └── models.sh           # download HEFs (models are not in the repo)
+├── Dockerfile              # stages: build, test, runtime; HAILORT_VERSION build arg
+├── docker-compose.yaml
+├── config.yaml             # documented example
+└── docs/main.md
+```
+
+## Plugins
+
+As in gocalis, a plugin is a Go package that registers a type from `init`, is linked
+in by a blank import in `cmd/goculus`, and is selected by `type:` in the config. Go has
+no practical runtime plugin loading, so plugins are compiled in. Plugins that need native
+libraries sit behind a **build tag**, so the default build stays pure Go:
+
+```go
+// cmd/goculus/plugins_hailo.go
+//go:build hailo
+
+package main
+
+import _ "github.com/eduardpaul/goculus/plugins/hailo"
+```
+
+Two images: `goculus` (no detector plugins that need native code) and
+`goculus:hailo`.
+
+The first plugin kind is the **detector**:
+
+```go
+// internal/detect
+type Detector interface {
+    // Input is the frame the detector wants: square side in pixels (frames come
+    // letterboxed to Size×Size RGB24) and frames per call.
+    Input() InputSpec // {Size int; Batch int}
+    // Detect runs a batch (len ≤ Batch) and returns, per frame, detections normalized
+    // to the model input with score ≥ minScore. Only classes with keep[c] true are
+    // returned (nil keeps all). ctx is checked before the frames go to the device; a
+    // call already running isn't interrupted.
+    Detect(ctx context.Context, frames [][]byte, minScore float32, keep map[int]bool) ([][]Det, error)
+    fmt.Stringer // one line on what is loaded, for logs
+    io.Closer
+}
+```
+
+Implementations must be safe for concurrent use. Plugins register a factory
+(`detect.Register("hailo", …)`) from `init`; `detect.New(detect.Config{Type, Model,
+Batch})` builds one.
+
+The interface is deliberately narrow: frames in, boxes out. It could later move out of
+process (a sidecar streaming boxes over a Unix socket) without the core changing.
+`trackreplay`, which feeds recorded boxes to the tracker, already works on that
+boundary.
+
+**plugins/hailo** opens the HEF with go-hailort, uses the camera count as the batch for
+multi-context models, and picks the decoder from the model's outputs: NMS by class
+(YOLOv8/11) or raw YOLO26 (raw outputs must be FLOAT32 NHWC). Setting the NMS threshold
+and running the batch happen under one lock, so concurrent callers with different
+thresholds don't affect each other.
+
+## Recording
+
+Per camera, one ffmpeg copying the main stream into 10 s MPEG‑TS segments:
+
+```
+ffmpeg -rtsp_transport tcp -i rtsp://<go2rtc>/<cam>_hd -map 0 -c copy \
+  -f segment -segment_time 10 -segment_format mpegts -reset_timestamps 1 \
+  -strftime 1 <dir>/<cam>/%Y%m%d/%H%M%S.ts
+```
+
+- **MPEG‑TS, not MP4:** a segment is readable while still being written (the "now" end
+  of a clip), survives a crash without a broken index, and segments join by plain
+  concatenation. Audio is kept as it arrives.
+- **Retention:** every minute, delete segments older than `retain` (12 h).
+- **Watchdog:** no new segment for 30 s → restart that ffmpeg, raise
+  `recording: stalled` on the camera's status (retained on MQTT), `ok` when it's back.
+- **Resolution:** record the camera's native main stream. Stream copy costs only disk;
+  downscaling would mean re-encoding, and the Pi 5 has no H.264 encoder. At
+  2–3 Mbps 1080p is about 11–16 GB per camera per 12 h.
+- **Time:** segment files are named by wall-clock start. A per-camera `latency` shifts
+  clip ranges to cover the 1–2 s that restreams arrive late.
+
+### Clips and keep
+
+| call | does |
+|---|---|
+| `GET /api/clip?cam=&start=&end=&format=anim` | Silent H.264 MP4, 480 px wide (~1 MB for 15 s), which chat apps show like a GIF. The only path that decodes and re-encodes: seconds of CPU per clip. |
+| `GET /api/clip?…&format=mp4` | Original quality with audio, stream copy, instant. |
+| `POST /api/keep?cam=&start=&end=&note=` | Copy the range out of the rolling buffer into `keep/`, never purged by retention. |
+| `GET /api/recordings?cam=` | Hours available, kept clips. |
+
+`start`/`end` take epoch seconds or RFC 3339. A clip ending in the future waits for it
+(plus one segment), so an automation can ask right after the event.
+
+## Detection pipeline
+
+### Frames
+
+One ffmpeg per camera reads the **substream** from go2rtc and writes raw frames to a
+pipe:
+
+```
+-vf fps=5,scale=640:640:force_original_aspect_ratio=decrease:force_divisible_by=2,
+    pad=640:640:(ow-iw)/2:(oh-ih)/2:color=0x727272
+-pix_fmt rgb24 -f rawvideo pipe:1     (with -threads 1)
+```
+
+- Go never decodes or scales; it reads fixed-size frames. The camera's own size comes
+  from ffmpeg's stream line and is used to undo the letterbox.
+- **Latest frame wins.** Each camera keeps only its newest frame, so a slow detector
+  never builds up latency.
+- The Pi 5 has no H.264 hardware decoder, so **decoding is the main CPU cost**. Use
+  small substreams (640×360/480). `decode: keyframes` decodes only I-frames
+  (`-skip_frame nokey`): with the camera's I-frame interval at 0.5–1 s that's 1–2 fps
+  for about a quarter of the CPU.
+
+### Batching
+
+Each tick (half the frame interval), the batcher takes the newest unseen frame of every
+camera and sends them to the detector together, up to the detector's batch size. For
+multi-context models that's what makes three cameras at 5 fps fit (see go-hailort's
+measurements).
+
+### Tracking
+
+YOLO-style detectors answer "what is in this frame" with no memory. `internal/track`
+links frames: each object gets an ID, survives short misses, and starts and ends
+explicitly. It is **ByteTrack**:
+
+1. Predict every track (Kalman filter: centre, aspect, height and their velocities).
+2. Match tracks to **high-score** detections (≥ 0.5) by IoU fused with score.
+3. Match the tracks still unmatched to **low-score** detections (0.1–0.5). A half-hidden
+   person scores low; this keeps their track. Low detections never start tracks.
+4. Unmatched tracks become **lost**; lost longer than `max_lost` (3 s) → **ended**.
+5. Leftover high detections confirm tracks seen once before; a confirmed track gets its
+   ID and a **started** event. A one-frame false positive never gets an ID.
+6. New tracks from high detections ≥ 0.6.
+
+Assignment is Hungarian, padded like ByteTrack's `lapjv(cost_limit)`. The detector runs
+with a 0.1 threshold so step 3 has its low-score detections.
+
+Departures from the reference, and why:
+
+- **Real time.** The Kalman step comes from frame timestamps, so dropped frames and
+  keyframe-only decoding still move boxes the right amount; `max_lost` is a duration.
+  Velocity noise is 1/80 instead of 1/160, because ByteTrack was tuned at 30 fps and
+  objects change speed more between frames at 5 fps.
+- **IDs at confirmation**, so they don't skip.
+- **Same class only:** a person track can't take a cat's detection. Cat/dog confusion at
+  night may call for grouping pet classes; that's a config option.
+- **Square units.** Boxes are normalized per axis; the tracker scales x by the camera's
+  aspect so the Kalman noise means the same horizontally and vertically.
+- **Gating (under evaluation).** Live, on a street camera, a car driving past took over
+  the track of a parked car it covered: the parked track matched the passing car,
+  followed it out of the image and expired, and the parked car came back with a new ID.
+  The candidate fix is DeepSORT's Mahalanobis gate on position: a track that has been
+  still for long is certain of its place and can't jump. It is implemented
+  (`Config.Gate`, off by default) and unit-tested (`TestGateRejectsJump`), and being
+  checked against recorded real sequences with `trackreplay`.
+  - The Kalman noise scales with box height, so the gate bites on wide, short boxes
+    (parked cars), where a sideways shift of 40 % of the width still overlaps enough to
+    match by IoU. For tall boxes (people) IoU is already the stricter test horizontally:
+    a still person's track accepts a same-size box shifted by up to about 20 % of its
+    height either way.
+
+Known limit: an object fully hidden for longer than `max_lost` (someone walking behind a
+parked van) comes back with a new ID. Bridging that needs appearance re-identification,
+which is out of scope.
+
+### Zones
+
+- **Position** is the **foot point**: bottom centre of the box, normalized 0–1. That's
+  where a person or a pet stands, which is what a zone on the floor means.
+- A zone is a polygon in the same coordinates (Frigate-style coordinates copy over
+  unchanged), optionally per label.
+- An object **enters** after `inertia` consecutive frames inside, and **leaves** after
+  `leave` (seconds) outside, lost or ended. Dwell time is tracked per object.
+- `ignore` polygons per camera drop detections whose foot point falls inside (a
+  poster, a TV, a reflective window). `min_score` and `min_area` per label filter
+  noise.
+- Caveat: a partly hidden person's box bottom is where the hiding object ends, not their
+  feet. Zones near large occluders need margin.
+
+## Events and state
+
+One event model, fanned out to every transport:
+
+| event | when | fields |
+|---|---|---|
+| `object.start` | a track is confirmed | cam, id, label, score, x, y, ts |
+| `object.end` | a track ends | cam, id, label, first, last, zones visited |
+| `zone.enter` | an object enters a zone | cam, zone, id, label, x, y, ts |
+| `zone.leave` | an object leaves | cam, zone, id, label, dwell |
+| `camera.status` | recording/detection state changes | cam, recording, detecting, detail |
+
+`ts` is the frame's time, so it can go straight into `/api/clip`.
+
+State, always current:
+
+- per camera: objects in view `[{id, label, score, x, y, box, zones, since}]`
+- per zone: occupancy `{person: n, cat: n, dog: n}`
+
+### MQTT
+
+| topic | retained | payload |
+|---|---|---|
+| `goculus/status` | yes (LWT) | `online` / `offline` |
+| `goculus/<cam>/events` | no | the events above |
+| `goculus/<cam>/objects` | no | objects in view, on change |
+| `goculus/<cam>/zones/<zone>` | yes | occupancy |
+| `goculus/<cam>/status` | yes | `{recording, detecting, detail}` |
+
+### HTTP and WebSocket
+
+- `GET /api/state`, `GET /api/cameras/<cam>/snapshot.jpg?boxes=1` (latest detection
+  frame), the clip and keep calls above, `GET /health`.
+- `GET /ws`: the event stream, plus state on connect.
+- A bearer token protects control calls and the WebSocket, as in gocalis
+  (`security.auth_token`).
+- `/`: a minimal page with cameras and their objects, zones drawn on the latest
+  snapshot, recording status, a from/to form that downloads a clip, and kept clips.
+  Plain embedded HTML and JS, no frontend build.
+
+### Node‑RED
+
+`node-red-contrib-goculus`: a config node (URL, token), an **events** node (filter by
+camera, zone, label and event type) and a **clip** node (camera + time range in, file
+out, ready for a Telegram node).
+
+## Configuration
+
+```yaml
+go2rtc: rtsp://127.0.0.1:8554
+mqtt: {url: tcp://127.0.0.1:1883, user: "", password: "", prefix: goculus}
+http: {listen: ":5050"}
+security: {auth_token: ""}
+
+record:
+  dir: /var/lib/goculus/rec
+  retain: 12h
+  segment: 10s
+
+detector:
+  type: hailo
+  model: /models/yolo26m.hef
+  fps: 5
+  decode: all            # or keyframes
+  labels: [person, cat, dog]
+
+track:
+  max_lost: 3s
+  gate: 0                # Mahalanobis gate (chi², 2 dof); 0 = off
+
+cameras:
+  front_door:
+    detect: front_door           # go2rtc stream for detection (substream)
+    record: front_door_hd        # go2rtc stream for recording (main stream)
+    latency: 2s
+    zones:
+      porch:
+        points: [[0.135,0.818],[0.159,1],[1,1],[1,0.699],[0.338,0.693]]
+        inertia: 5
+        leave: 5s
+    ignore: []
+```
+
+`goculus check` validates the file (streams reachable, zones inside 0–1, model loads)
+and exits.
+
+## Deployment
+
+- Docker, host network (to reach go2rtc's local RTSP), running as a non-root user.
+- **Hailo:** the host has the driver (`hailort-pcie-driver`, DKMS); the container gets
+  `/dev/hailo0` and **the same `hailort` version** as the host. The image is built
+  with `--build-arg HAILORT_VERSION=$(dpkg-query -W -f='${Version}' hailort)`. After a
+  host `apt upgrade` that moves HailoRT, the detector refuses to start with a message
+  naming both versions; rebuild the image.
+- Models are downloaded by `scripts/models.sh` (Hailo Model Zoo URLs for hailo8 and
+  hailo8l), not shipped.
+- Disk: recordings on a local SSD. At 3 cameras × 2–3 Mbps that's about 30–50 GB for
+  12 h, and roughly 45 TB written per year. Check the drive's TBW.
+
+## Resource budget
+
+Measured with the spike, Pi 5 + Hailo‑8, a 1280×720 H.264 20 fps stream as input,
+detection at 5 fps. CPU is % of one core.
+
+| run | ffmpeg decode (each) | goculus process | detector | frame → result |
+|---|---|---|---|---|
+| `yolov8s_h8`, 1 camera | 9.6 %, 80 MB | 3.2 %, 63 MB | 10 ms/frame | ~50 ms |
+| `yolo26m`, 3 cameras, batch 3 | 11.7 %, 85 MB | 10.5 %, 115 MB | 62 ms/batch | ~110 ms |
+| tracker | — | 0.035 ms/frame | — | — |
+
+Substreams smaller than 720p decode cheaper. Still to measure: the recorder (expected
+under 5 % of a core for 3 cameras, since it only copies) and clip encoding.
+
+## Testing
+
+- Unit tests: letterbox, decoders (in go-hailort), tracker scenarios (walk, gap,
+  low-score rescue, confirmation, expiry, crossing, class gate, passing occluder),
+  Hungarian, zones, clip range selection.
+- **Recorded fixtures:** `goculus` can dump every frame's detections as JSON lines;
+  `tools/trackreplay` runs the tracker over them. Real sequences (a car passing parked
+  ones, a person walking behind a car) become regression tests.
+- `internal/source` runs against a fake ffmpeg (a shell script that prints a stream line
+  and frames), covering size parsing, giving up without a size, ffmpeg's last error in
+  the returned error (credentials redacted), and shutdown.
+- Build tags: `hailo` builds the Hailo plugin (needs cgo and libhailort); `hailo_device`
+  marks tests that open a device. CI (`.github/workflows/test.yml`) runs the default,
+  pure-Go build with `-race`; the hailo build and device tests run on a machine with
+  HailoRT.
+- `go test -race` doesn't run on Raspberry Pi 5 kernels (47-bit address space;
+  ThreadSanitizer needs 48), so the Dockerfile's `test` stage on the Pi runs without it;
+  CI runs it.
+- Lint: `.golangci.yml` (from the golang-lint skill); not run yet, so not in CI.
+
+## Development
+
+- go-hailort isn't published yet. Clone it next to goculus; the (gitignored)
+  `go.work` uses both:
+
+  ```
+  go 1.26
+  use (
+      .
+      ../go-hailort
+  )
+  ```
+
+- `go build ./cmd/goculus` builds without native detectors (`goculus version` lists
+  none). `go build -tags hailo ./cmd/goculus` adds the Hailo one (needs cgo and
+  libhailort).
+- `goculus bench -model … -cam name=rtsp://…` runs detection and tracking on live
+  streams; `-dump` records detections; `go run ./tools/trackreplay -in …` replays them.
+- Only one process can open a Hailo device. Stop a running goculus before `bench`.
+- When go-hailort is published (tagged), add it to `go.mod` with `require` and turn on
+  the `go mod tidy` check in CI; until then `go mod tidy` fails, because the `hailo` tag
+  imports a module go.mod doesn't list.
+- Logging is `log/slog` (`internal/source` takes a `*slog.Logger`); `bench` prints
+  human-readable lines.
+
+## Roadmap
+
+1. Repo skeleton: ~~source, detect (interface, registry, letterbox), track, dump, hailo
+   plugin on go-hailort, `bench` and `trackreplay`~~ (moved from the spike,
+   2026‑12‑01); config and supervise to do.
+2. Settle tracker gating on recorded data; zones and events; MQTT and WebSocket.
+   Move bench's batching loop into `internal/pipeline`.
+3. Recorder, clips, keep, watchdog.
+4. HTTP API, web page, `check`. With `run --role` and `check` the CLI moves to Cobra
+   (golang-cli skill), with a persistent `--config`.
+   Metrics on the HTTP plane (Prometheus `/metrics`): detector duration, frame age,
+   frames and dropped frames per camera, ffmpeg restarts per camera, segment age for
+   the watchdog. pprof behind an environment variable.
+5. Docker images and compose example; models script.
+6. Node‑RED nodes.
+
+## Open questions
+
+- Audio in recordings: keep it for every camera, or per camera?
+- How long kept clips live (forever, or a separate retention).
+- Pet class grouping (cat/dog) by default?
+- Licence (to choose before the first release). Models are not included; most YOLO
+  models are AGPL‑3.0.

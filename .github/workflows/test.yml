@@ -1,0 +1,38 @@
+name: Tests
+
+# The default build is pure Go (no detector plugins that need native code), so it runs on
+# any runner. The hailo build needs libhailort and the unpublished go-hailort module: it is
+# built and tested on a machine with HailoRT (see docs/main.md, Testing).
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  GOWORK: "off"
+
+jobs:
+  test:
+    name: Test (Go ${{ matrix.go }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        go: ["1.26", "stable"]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version: ${{ matrix.go }}
+      - name: Build
+        run: go build ./...
+      - name: Vet
+        run: go vet ./...
+      - name: Test
+        run: go test -race -shuffle=on -coverprofile=coverage.out ./...
+      # go mod tidy is skipped until go-hailort is published: the hailo build tag needs it
+      # in go.mod (docs/main.md, Development).

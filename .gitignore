@@ -1,0 +1,20 @@
+# Compiled binaries
+/goculus
+/trackreplay
+*.test
+*.out
+
+# Models (downloaded by scripts/models.sh, not shipped)
+models/
+*.hef
+
+# HailoRT writes its log to the working directory (or $HAILORT_LOGGER_PATH)
+hailort.log
+
+# Recordings and detection dumps from local runs
+rec/
+*.jsonl
+
+# Local workspace with sibling modules (go-hailort isn't published yet)
+go.work
+go.work.sum
