@@ -701,5 +701,4 @@ under 5 % of a core for 3 cameras, since it only copies) and clip encoding.
 - Audio in recordings: keep it for every camera, or per camera?
 - How long kept clips live (forever, or a separate retention).
 - Pet class grouping (cat/dog) by default?
-- Licence (to choose before the first release). Models are not included; most YOLO
-  models are AGPL‑3.0.
+- ~~Licence~~: MIT (LICENSE). Models are not included; most YOLO models are AGPL‑3.0.

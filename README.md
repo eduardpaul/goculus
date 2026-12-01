@@ -19,3 +19,5 @@ Status: design. Detection, tracking and the Hailo path work as a spike. See
 
 Sibling module: [go-hailort](https://github.com/eduardpaul/go-hailort), the Go binding
 for HailoRT.
+
+MIT licence (LICENSE).
