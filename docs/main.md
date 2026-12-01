@@ -443,15 +443,22 @@ State, always current:
 
 ### MQTT
 
+`goculus run` publishes (`internal/mqtt`, paho). Payloads are JSON; names in topics have
+spaces as underscores (`teddy_bear`). It only publishes while connected (nothing queues
+while the broker is away) and republishes every retained state on each (re)connection.
+`<prefix>/status` is `online` on connect, `offline` on a clean stop and, through the
+broker's last will, on a crash. QoS 1 for events and retained states, 0 for the
+per-frame streams.
+
 | topic | retained | payload |
 |---|---|---|
 | `goculus/status` | yes (LWT) | `online` / `offline` |
 | `goculus/<cam>/events` | no | the events above |
-| `goculus/<cam>/objects` | no | objects in view, each frame while not empty |
-| `goculus/<cam>/labels/<label>` | no | the positions of one label, each frame while any is in view: `[{id, x, y, ground: {x, y}, speed, state}]` ("where are the cats", in metres with calibration) |
+| `goculus/<cam>/objects` | no | objects in view, each frame while not empty, then `[]` once |
+| `goculus/<cam>/labels/<label>` | no | the objects of one label, each frame while any is in view, then `[]` once: `[{id, x, y, ground: {x, y}, speed, state, …}]` ("where are the cats", in metres with calibration) |
 | `goculus/<cam>/zones/<zone>` | yes | occupancy |
 | `goculus/<cam>/points/<point>` | yes | `{level, eta, id}`, on change |
-| `goculus/<cam>/status` | yes | `{recording, detecting, detail}` |
+| `goculus/<cam>/status` | yes | `{detecting, detail}`: detecting is false while the detector is down or no frames came for 10 s (recording to come) |
 
 ### HTTP and WebSocket
 
@@ -601,6 +608,12 @@ under 5 % of a core for 3 cameras, since it only copies) and clip encoding.
   )
   ```
 
+- `goculus run -config config.yaml` runs every camera of the config: frame sources,
+  batches to the detector (reopened with backoff if it fails, while the sources keep
+  running: `internal/pipeline`), a tracker and scene per camera, events logged and
+  published to MQTT. SIGTERM stops it cleanly; ffmpeg children die with it even on a
+  crash (`Pdeathsig`). `config.example.yaml` is the documented example (a test keeps it
+  valid).
 - `go build ./cmd/goculus` builds without native detectors (`goculus version` lists
   none). `go build -tags hailo ./cmd/goculus` adds the Hailo one (needs cgo and
   libhailort).
@@ -624,9 +637,9 @@ under 5 % of a core for 3 cameras, since it only copies) and clip encoding.
    2026‑12‑01); config and supervise to do.
 2. ~~Settle tracker gating on recorded data~~ (gate + occlusion handling, 2026‑12‑01);
    ~~scene: zones, motion, points, ground calibration, events; config.yaml;
-   `calibrate`~~ (2026‑12‑01); next: `goculus run` with MQTT (events, objects, labels,
-   zones, points) and the WebSocket.
-   Move bench's batching loop into `internal/pipeline`.
+   `calibrate`~~ (2026‑12‑01); ~~`goculus run` with MQTT (events, objects, labels,
+   zones, points, statuses)~~ (2026‑12‑01); the WebSocket comes with the HTTP API.
+   ~~Move bench's batching loop into `internal/pipeline`~~ (shared by run and bench).
 3. Recorder, clips, keep, watchdog.
 4. HTTP API, web page, `check`. With `run --role` and `check` the CLI moves to Cobra
    (golang-cli skill), with a persistent `--config`.

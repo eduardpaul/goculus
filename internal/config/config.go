@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"slices"
+	"strings"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -156,9 +157,20 @@ func Parse(b []byte) (*File, error) {
 	}
 	var errs []error
 	for _, name := range f.CameraNames() {
-		if _, err := scene.New(f.Cameras[name].Scene(name, 0)); err != nil {
+		c := f.Cameras[name]
+		errs = append(errs, checkName("camera", name))
+		for z := range c.Zones {
+			errs = append(errs, checkName("camera "+name+": zone", z))
+		}
+		for p := range c.Points {
+			errs = append(errs, checkName("camera "+name+": point", p))
+		}
+		if _, err := scene.New(c.Scene(name, 0)); err != nil {
 			errs = append(errs, fmt.Errorf("camera %s: %w", name, err))
 		}
+	}
+	if f.Detector.Decode != "" && f.Detector.Decode != "all" && f.Detector.Decode != "keyframes" {
+		errs = append(errs, fmt.Errorf("detector: decode %q, want all or keyframes", f.Detector.Decode))
 	}
 	if f.Track.Gate != nil && *f.Track.Gate < 0 {
 		errs = append(errs, errors.New("track: gate must be ≥ 0"))
@@ -167,6 +179,50 @@ func Parse(b []byte) (*File, error) {
 		return nil, fmt.Errorf("config: %w", err)
 	}
 	return &f, nil
+}
+
+// checkName rejects names that can't be MQTT topic levels.
+func checkName(what, name string) error {
+	if name == "" || strings.ContainsAny(name, "/+#") {
+		return fmt.Errorf("%s %q: names can't be empty or contain / + #", what, name)
+	}
+	return nil
+}
+
+// StreamURL is the URL of a go2rtc stream: stream itself when it is already a URL (or a
+// file path), else go2rtc's RTSP address (default rtsp://127.0.0.1:8554) + "/" + stream.
+func (f *File) StreamURL(stream string) string {
+	if strings.Contains(stream, "://") || strings.HasPrefix(stream, "/") {
+		return stream
+	}
+	base := f.Go2RTC
+	if base == "" {
+		base = "rtsp://127.0.0.1:8554"
+	}
+	return strings.TrimSuffix(base, "/") + "/" + stream
+}
+
+// Labels is what the detector must report: detector.labels if set, else every label the
+// cameras follow (nil, all of them, when a camera follows every label).
+func (f *File) Labels() []string {
+	if f.Detector.Labels != nil {
+		return f.Detector.Labels
+	}
+	seen := map[string]bool{}
+	var labels []string
+	for _, name := range f.CameraNames() {
+		c := f.Cameras[name]
+		if c.Labels == nil {
+			return nil
+		}
+		for _, l := range c.Labels {
+			if !seen[l] {
+				seen[l] = true
+				labels = append(labels, l)
+			}
+		}
+	}
+	return labels
 }
 
 // CameraNames lists the cameras, sorted.

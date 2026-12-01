@@ -64,6 +64,8 @@ func TestParseErrors(t *testing.T) {
 		"bad duration":  "track: {max_lost: soon}",
 		"ground point":  "cameras: {a: {points: {p: {ground: [1, 1], radius: 1}}}}",
 		"negative gate": "track: {gate: -1}",
+		"topic name":    "cameras: {a: {zones: {'x/y': {polygon: [[0,0],[1,0],[1,1]]}}}}",
+		"decode":        "detector: {decode: sometimes}",
 	}
 	for name, y := range tests {
 		if _, err := Parse([]byte(y)); err == nil {
@@ -71,5 +73,38 @@ func TestParseErrors(t *testing.T) {
 		} else if !strings.Contains(err.Error(), "config") {
 			t.Errorf("%s: %v", name, err)
 		}
+	}
+}
+
+func TestStreamURLAndLabels(t *testing.T) {
+	t.Parallel()
+	f, err := Parse([]byte(sample))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := f.StreamURL("backyard"); got != "rtsp://127.0.0.1:8554/backyard" {
+		t.Fatal(got)
+	}
+	if got := f.StreamURL("rtsp://cam/x"); got != "rtsp://cam/x" {
+		t.Fatal(got)
+	}
+	if got := f.Labels(); got != nil { // backyard follows every label
+		t.Fatalf("labels %v", got)
+	}
+	f.Cameras["backyard"] = Camera{Labels: []string{"person", "cat"}}
+	if got := f.Labels(); strings.Join(got, ",") != "person,cat,car" {
+		t.Fatalf("labels %v", got)
+	}
+}
+
+// The documented example in the repository root must stay valid.
+func TestExampleConfig(t *testing.T) {
+	t.Parallel()
+	f, err := Load("../../config.example.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(f.Cameras) != 2 || len(f.Cameras["backyard"].Points) != 4 {
+		t.Fatalf("example: %+v", f.Cameras)
 	}
 }

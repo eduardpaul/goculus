@@ -1,0 +1,59 @@
+# goculus configuration (see docs/main.md). Unknown keys are errors.
+# Copy to config.yaml and adapt: `goculus run -config config.yaml`.
+
+# go2rtc's RTSP address: camera streams are named relative to it.
+go2rtc: rtsp://127.0.0.1:8554
+
+# Events and states go to MQTT under <prefix>/… (empty url: logs only).
+mqtt:
+  url: tcp://127.0.0.1:1883
+  user: ""
+  password: ""
+  prefix: goculus
+
+detector:
+  type: hailo                    # needs a build with -tags hailo
+  model: /models/yolo26m.hef     # or yolov8s_h8.hef, yolov11m.hef
+  fps: 5                         # frames per second per camera
+  decode: all                    # or keyframes (I-frames only: less CPU, 1–2 fps)
+  # batch: 3                     # frames per detector call (default: number of cameras)
+  # labels: [person, cat, dog]   # default: every label the cameras follow
+
+track:
+  max_lost: 3s                   # a lost track waits this long to be found again
+  gate: 9.21                     # position gate (chi², 2 dof); 0 = off
+  occlusion: true                # anchor boxes covered from below on their top edge
+
+cameras:
+  front_door:
+    detect: front_door           # go2rtc stream for detection (a substream)
+    labels: [person, cat, dog, car]
+    zones:
+      porch:                     # polygon in image coordinates (0–1)
+        polygon: [[0.135,0.818],[0.159,1],[1,1],[1,0.699],[0.338,0.693]]
+        labels: [person]
+        inertia: 5               # frames inside before entering
+        leave: 5s                # outside this long before leaving
+      street:                    # someone parks: zone.stationary with arrived: true
+        polygon: [[0,0.48],[1,0.45],[1,0.80],[0,0.74]]
+        labels: [car]
+        stationary: 30s
+    ignore: []                   # polygons whose detections are dropped (a poster, a TV)
+
+  backyard:
+    detect: backyard
+    labels: [person, cat, dog]
+    # Ground calibration: marks on the ground, image position → metres from the site's
+    # origin (shared by every camera). 5 or more; check with `goculus calibrate`.
+    ground:
+      - {image: [0.08, 0.95], ground: [0, 0]}
+      - {image: [0.93, 0.96], ground: [6, 0]}
+      - {image: [0.78, 0.42], ground: [6, 9]}
+      - {image: [0.21, 0.43], ground: [0, 9]}
+      - {image: [0.4923, 0.6378], ground: [3, 4.5]}
+    motion: {still: 10s, still_speed: 0.15, move_speed: 0.4}   # m/s with ground
+    points:                      # lights: level 0–1 follows people, with lead and hold
+      light_1: {ground: [1, 1], radius: 2.5, lead: 1s, hold: 8s}
+      light_2: {ground: [5, 1], radius: 2.5, lead: 1s, hold: 8s}
+      light_3: {ground: [1, 8], radius: 2.5, lead: 1s, hold: 8s}
+      light_4: {ground: [5, 8], radius: 2.5, lead: 1s, hold: 8s}

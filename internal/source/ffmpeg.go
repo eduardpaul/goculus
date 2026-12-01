@@ -186,6 +186,7 @@ func (t *stderrTail) String() string {
 
 func (s *Source) runOnce(ctx context.Context) error {
 	cmd := exec.CommandContext(ctx, s.cfg.FFmpeg, s.args()...) //nolint:gosec // binary and URL come from the operator's config
+	dieWithParent(cmd)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return err

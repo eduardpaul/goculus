@@ -23,17 +23,18 @@ import (
 	"io"
 	"log"
 	"log/slog"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/eduardpaul/goculus/internal/config"
 	"github.com/eduardpaul/goculus/internal/detect"
 	"github.com/eduardpaul/goculus/internal/dump"
-	"github.com/eduardpaul/goculus/internal/scene"
+	"github.com/eduardpaul/goculus/internal/pipeline"
 	"github.com/eduardpaul/goculus/internal/source"
 	"github.com/eduardpaul/goculus/internal/track"
 )
@@ -110,17 +111,6 @@ func parseLabels(s string) (map[int]bool, error) {
 	return keep, nil
 }
 
-// benchCam is one camera's state in bench.
-type benchCam struct {
-	src     *source.Source
-	cfg     *config.Camera // its config section, if any
-	tracker *track.Tracker // created on the first frame (it needs the aspect)
-	scene   *scene.Scene   // likewise
-	tracks  []track.Track
-	lastSeq uint64
-	snap    snapper
-}
-
 func bench(ctx context.Context, args []string, stderr io.Writer) error {
 	o, err := parseBench(args, stderr)
 	if err != nil {
@@ -132,7 +122,7 @@ func bench(ctx context.Context, args []string, stderr io.Writer) error {
 			return err
 		}
 		if !o.set["labels"] {
-			o.labels = configLabels(cfg)
+			o.labels = strings.Join(cfg.Labels(), ",")
 		}
 	}
 	keep, err := parseLabels(o.labels)
@@ -140,15 +130,6 @@ func bench(ctx context.Context, args []string, stderr io.Writer) error {
 		return err
 	}
 	lg := log.New(stderr, "", log.LstdFlags)
-
-	t0 := time.Now()
-	det, err := detect.New(detect.Config{Type: o.detType, Model: o.model, Batch: o.batch})
-	if err != nil {
-		return err
-	}
-	defer det.Close()
-	in := det.Input()
-	lg.Printf("detector: %s (loaded in %s)", det, time.Since(t0).Round(time.Millisecond))
 
 	tcfg := track.DefaultConfig(o.fps)
 	if cfg != nil {
@@ -165,14 +146,15 @@ func bench(ctx context.Context, args []string, stderr io.Writer) error {
 		detScore = tcfg.Low
 	}
 
-	var enc *dump.Encoder
+	b := &benchSink{lg: lg, minScore: float32(o.score), track: o.track, cpu: newCPUMeter(),
+		statsT: time.Now(), cams: map[string]*benchCam{}}
 	if o.dump != "" {
 		f, err := os.OpenFile(o.dump, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o640)
 		if err != nil {
 			return err
 		}
 		defer f.Close()
-		enc = dump.NewEncoder(f)
+		b.enc = dump.NewEncoder(f)
 	}
 	if o.snap != "" {
 		if err := os.MkdirAll(o.snap, 0o750); err != nil {
@@ -180,146 +162,92 @@ func bench(ctx context.Context, args []string, stderr io.Writer) error {
 		}
 	}
 
-	if o.dur > 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, o.dur)
-		defer cancel()
-	}
-	ctx, cancel := context.WithCancel(ctx)
-	var wg sync.WaitGroup
-	defer wg.Wait() // runs after cancel: every ffmpeg has stopped when bench returns
-	defer cancel()
-
-	slogger := slog.New(slog.NewTextHandler(stderr, nil))
-	cams := make([]*benchCam, 0, len(o.cams))
+	var cams []pipeline.Camera
 	for _, c := range o.cams {
 		name, url, ok := strings.Cut(c, "=")
 		if !ok || name == "" || strings.ContainsAny(name, `/\`) {
 			return fmt.Errorf("%w: bad -cam %q (want name=url; the name can't contain slashes)", errUsage, c)
 		}
-		src := source.New(source.Config{Name: name, URL: url, FPS: o.fps, Size: in.Size,
-			Keyframes: o.keyframes, FFmpeg: o.ffmpg, Logger: slogger})
-		bc := &benchCam{src: src, snap: snapper{dir: o.snap, size: in.Size, log: lg}}
+		pc := pipeline.Camera{Name: name, URL: url}
 		if cfg != nil {
-			if c, ok := cfg.Cameras[name]; ok {
-				bc.cfg = &c
+			if cc, ok := cfg.Cameras[name]; ok {
+				sc := cc.Scene(name, 0)
+				pc.Scene = &sc
 			} else {
 				lg.Printf("%s: not in %s: no scene", name, o.config)
 			}
 		}
-		cams = append(cams, bc)
-		wg.Go(func() { src.Run(ctx) })
+		cams = append(cams, pc)
+		b.cams[name] = &benchCam{snap: snapper{dir: o.snap, log: lg}}
 	}
 
-	b := &benchLoop{lg: lg, det: det, in: in, cams: cams, keep: keep, detScore: detScore,
-		minScore: float32(o.score), track: o.track, tcfg: tcfg, enc: enc, cpu: newCPUMeter(), statsT: time.Now()}
-	tick := time.NewTicker(time.Duration(float64(time.Second) / o.fps / 2))
-	defer tick.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			lg.Print("done")
-			return nil
-		case <-tick.C:
-		}
-		if err := b.tick(ctx); err != nil {
-			if ctx.Err() != nil {
-				return nil
-			}
-			return err
-		}
+	if o.dur > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, o.dur)
+		defer cancel()
 	}
+	t0 := time.Now()
+	err = pipeline.Run(ctx, pipeline.Config{
+		Cameras: cams,
+		Open: func() (detect.Detector, error) {
+			d, err := detect.New(detect.Config{Type: o.detType, Model: o.model, Batch: o.batch})
+			if err == nil {
+				lg.Printf("detector: %s (loaded in %s)", d, time.Since(t0).Round(time.Millisecond))
+			}
+			return d, err
+		},
+		FPS:       o.fps,
+		Keyframes: o.keyframes,
+		FFmpeg:    o.ffmpg,
+		Track:     tcfg,
+		Keep:      keep,
+		MinScore:  detScore,
+		Logger:    slog.New(slog.NewTextHandler(stderr, nil)),
+	}, b.frame)
+	lg.Print("done")
+	return err
 }
 
-// benchLoop is bench's per-tick work and its running stats.
-type benchLoop struct {
+// benchCam is one camera's state in bench.
+type benchCam struct {
+	tracks []track.Track
+	snap   snapper
+}
+
+// benchSink prints what each frame brings, and stats every 10 s.
+type benchSink struct {
 	lg       *log.Logger
-	det      detect.Detector
-	in       detect.InputSpec
-	cams     []*benchCam
-	keep     map[int]bool
-	detScore float32 // threshold given to the detector
+	cams     map[string]*benchCam
 	minScore float32 // threshold for printing raw detections (without tracking)
 	track    bool
-	tcfg     track.Config
 	enc      *dump.Encoder
 	cpu      *cpuMeter
 
-	nFrames, nCalls               int
-	detTime, ageTotal, trackTotal time.Duration
-	statsT                        time.Time
+	nFrames           int
+	calls             float64 // detector calls (a batch of n frames counts 1/n per frame)
+	detTime, ageTotal time.Duration
+	statsT            time.Time
 }
 
-// tick sends every camera's new frame to the detector (in batches) and handles results.
-func (b *benchLoop) tick(ctx context.Context) error {
-	var frames []*source.Frame
-	var owners []*benchCam
-	for _, c := range b.cams {
-		if f := c.src.Latest(c.lastSeq); f != nil {
-			c.lastSeq = f.Seq
-			frames = append(frames, f)
-			owners = append(owners, c)
-		}
-	}
-	for start := 0; start < len(frames); start += b.in.Batch {
-		end := min(start+b.in.Batch, len(frames))
-		bufs := make([][]byte, 0, end-start)
-		for _, f := range frames[start:end] {
-			bufs = append(bufs, f.RGB)
-		}
-		t := time.Now()
-		res, err := b.det.Detect(ctx, bufs, b.detScore, b.keep)
-		if err != nil {
-			return err
-		}
-		b.detTime += time.Since(t)
-		b.nCalls++
-		for i, f := range frames[start:end] {
-			b.frame(owners[start+i], f, res[i])
-		}
-	}
-	if time.Since(b.statsT) >= 10*time.Second {
-		b.stats()
-	}
-	return nil
-}
-
-func (b *benchLoop) frame(c *benchCam, f *source.Frame, raw []detect.Det) {
+func (b *benchSink) frame(r pipeline.Result) {
+	c := b.cams[r.Cam]
+	f := r.Frame
 	b.nFrames++
-	lb := detect.NewLetterbox(b.in.Size, f.W, f.H)
-	if c.cfg != nil && c.scene == nil {
-		sc, err := scene.New(c.cfg.Scene(f.Cam, float64(f.W)/float64(f.H)))
-		if err != nil {
-			b.lg.Printf("%s: %v", f.Cam, err)
-			c.cfg = nil
-		}
-		c.scene = sc
-	}
-	dets := make([]detect.Det, 0, len(raw))
-	for _, d := range raw {
-		if u, ok := lb.Unbox(d); ok && (c.scene == nil || c.scene.Keep(u)) {
-			dets = append(dets, u)
-		}
-	}
+	b.calls += 1 / float64(r.Batch)
+	b.detTime += r.DetectTime / time.Duration(r.Batch)
 	b.ageTotal += time.Since(f.Time)
 	if b.enc != nil {
-		if err := b.enc.Encode(dump.Frame{Cam: f.Cam, T: f.Time.UnixNano(), W: f.W, H: f.H, Dets: dets}); err != nil {
+		if err := b.enc.Encode(dump.Frame{Cam: f.Cam, T: f.Time.UnixNano(), W: f.W, H: f.H, Dets: r.Dets}); err != nil {
 			b.lg.Printf("dump: %v", err)
 		}
 	}
 	if !b.track {
-		b.printDets(f, dets)
-		c.snap.maybe(f, lb, dets, len(dets) > 0)
+		b.printDets(f, r.Dets)
+		c.snap.maybe(f, r.Letterbox, r.Dets, len(r.Dets) > 0)
+		b.maybeStats()
 		return
 	}
-	if c.tracker == nil {
-		cfg := b.tcfg
-		cfg.Aspect = float64(f.W) / float64(f.H)
-		c.tracker = track.New(cfg)
-	}
-	t := time.Now()
-	tr := c.tracker.Update(dets, f.Time)
-	b.trackTotal += time.Since(t)
+	tr := r.Track
 	c.tracks = tr.Tracks
 	for _, s := range tr.Started {
 		fx, fy := s.Box.Foot()
@@ -330,15 +258,14 @@ func (b *benchLoop) frame(c *benchCam, f *source.Frame, raw []detect.Det) {
 		b.lg.Printf("%s: - #%d %s after %s, %d hits, last foot(%.3f,%.3f)",
 			f.Cam, e.ID, e.Label, e.Last.Sub(e.First).Round(100*time.Millisecond), e.Hits, fx, fy)
 	}
-	if c.scene != nil {
-		out := c.scene.Update(f.Time, tr)
-		for _, e := range out.Events {
+	if r.Scene != nil {
+		for _, e := range r.Scene.Events {
 			b.lg.Printf("%s: %s", f.Cam, e)
 		}
-		for _, z := range out.Zones {
+		for _, z := range r.Scene.Zones {
 			b.lg.Printf("%s: %s", f.Cam, z)
 		}
-		for _, p := range out.Points {
+		for _, p := range r.Scene.Points {
 			b.lg.Printf("%s: %s", f.Cam, p)
 		}
 	}
@@ -348,10 +275,11 @@ func (b *benchLoop) frame(c *benchCam, f *source.Frame, raw []detect.Det) {
 			boxes = append(boxes, tk.Box)
 		}
 	}
-	c.snap.maybe(f, lb, boxes, len(tr.Started) > 0)
+	c.snap.maybe(f, r.Letterbox, boxes, len(tr.Started) > 0)
+	b.maybeStats()
 }
 
-func (b *benchLoop) printDets(f *source.Frame, dets []detect.Det) {
+func (b *benchSink) printDets(f *source.Frame, dets []detect.Det) {
 	var parts []string
 	for _, d := range dets {
 		if d.Score < b.minScore {
@@ -366,23 +294,25 @@ func (b *benchLoop) printDets(f *source.Frame, dets []detect.Det) {
 	}
 }
 
-func (b *benchLoop) stats() {
+func (b *benchSink) maybeStats() {
 	el := time.Since(b.statsT)
-	var s strings.Builder
-	fmt.Fprintf(&s, "stats: %.1f frames/s, detector %.1f ms/call, frame age at result %.0f ms",
-		float64(b.nFrames)/el.Seconds(), ms(b.detTime, b.nCalls), ms(b.ageTotal, b.nFrames))
-	if b.track {
-		fmt.Fprintf(&s, ", track %.3f ms/frame", ms(b.trackTotal, b.nFrames))
+	if el < 10*time.Second {
+		return
 	}
+	var s strings.Builder
+	perCall := 0.0
+	if b.calls > 0 {
+		perCall = float64(b.detTime.Microseconds()) / 1000 / b.calls
+	}
+	fmt.Fprintf(&s, "stats: %.1f frames/s, detector %.1f ms/call, frame age at result %.0f ms",
+		float64(b.nFrames)/el.Seconds(), perCall, ms(b.ageTotal, b.nFrames))
 	fmt.Fprintf(&s, " | goculus: cpu %.1f%% rss %d MB", b.cpu.pct("self", os.Getpid()), rssMB(os.Getpid()))
-	for _, c := range b.cams {
-		if pid := c.src.PID(); pid > 0 {
-			fmt.Fprintf(&s, " | ffmpeg %s: cpu %.1f%% rss %d MB",
-				c.src.Name(), b.cpu.pct(strconv.Itoa(pid), pid), rssMB(pid))
-		}
+	for _, child := range ffmpegChildren() {
+		fmt.Fprintf(&s, " | ffmpeg %d: cpu %.1f%% rss %d MB", child, b.cpu.pct(strconv.Itoa(child), child), rssMB(child))
 	}
 	b.lg.Print(s.String())
-	for _, c := range b.cams {
+	for _, name := range slices.Sorted(maps.Keys(b.cams)) {
+		c := b.cams[name]
 		if len(c.tracks) == 0 {
 			continue
 		}
@@ -392,9 +322,28 @@ func (b *benchLoop) stats() {
 			parts = append(parts, fmt.Sprintf("#%d %s %s foot(%.3f,%.3f) v(%+.2f,%+.2f)/s %s",
 				tk.ID, tk.Label, tk.State, fx, fy, tk.VX, tk.VY, time.Since(tk.First).Round(time.Second)))
 		}
-		b.lg.Printf("tracks %s: %s", c.src.Name(), strings.Join(parts, " | "))
+		b.lg.Printf("tracks %s: %s", name, strings.Join(parts, " | "))
 	}
-	b.nFrames, b.nCalls, b.detTime, b.ageTotal, b.trackTotal, b.statsT = 0, 0, 0, 0, 0, time.Now()
+	b.nFrames, b.calls, b.detTime, b.ageTotal, b.statsT = 0, 0, 0, 0, time.Now()
+}
+
+// ffmpegChildren lists this process's child ffmpeg processes (the frame sources).
+func ffmpegChildren() []int {
+	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/task/%d/children", os.Getpid(), os.Getpid()))
+	if err != nil {
+		return nil
+	}
+	var pids []int
+	for f := range strings.FieldsSeq(string(b)) {
+		pid, err := strconv.Atoi(f)
+		if err != nil {
+			continue
+		}
+		if comm, err := os.ReadFile(fmt.Sprintf("/proc/%d/comm", pid)); err == nil && strings.TrimSpace(string(comm)) == "ffmpeg" {
+			pids = append(pids, pid)
+		}
+	}
+	return pids
 }
 
 func ms(d time.Duration, n int) float64 {
@@ -408,7 +357,6 @@ func ms(d time.Duration, n int) float64 {
 // at most every 3 s.
 type snapper struct {
 	dir  string
-	size int
 	log  *log.Logger
 	done bool
 	last time.Time
@@ -420,7 +368,7 @@ func (s *snapper) maybe(f *source.Frame, lb detect.Letterbox, boxes []detect.Det
 	}
 	s.done, s.last = true, time.Now()
 	p := filepath.Join(s.dir, fmt.Sprintf("%s_%s_%d.jpg", f.Cam, f.Time.Format("150405"), f.Seq))
-	if err := saveSnap(p, f.RGB, s.size, lb, boxes); err != nil {
+	if err := saveSnap(p, f.RGB, lb.Size, lb, boxes); err != nil {
 		s.log.Printf("snap: %v", err)
 		return
 	}
@@ -516,24 +464,4 @@ func rssMB(pid int) int {
 		}
 	}
 	return 0
-}
-
-// configLabels is every label the configured cameras follow, comma-separated ("" when a
-// camera follows all of them).
-func configLabels(cfg *config.File) string {
-	seen := map[string]bool{}
-	var labels []string
-	for _, name := range cfg.CameraNames() {
-		c := cfg.Cameras[name]
-		if c.Labels == nil {
-			return ""
-		}
-		for _, l := range c.Labels {
-			if !seen[l] {
-				seen[l] = true
-				labels = append(labels, l)
-			}
-		}
-	}
-	return strings.Join(labels, ",")
 }
