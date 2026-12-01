@@ -9,7 +9,7 @@ camera:
   hfov: 105                      # wide-angle
   width: 1280
   height: 720
-  k1: 0                          # radial distortion (try -0.08 for a barrel lens)
+  k1: -0.1                       # radial distortion: a wide lens bends straight lines (barrel)
 fps: 5
 duration: 150s
 sky: [120, 170, 235]
@@ -54,8 +54,15 @@ marks:                           # what you'd measure with a tape
     - {at: [0, 15], height: 2.4}         # back-left wall corner
     - {at: [5.5, 13.3], height: 2.5}     # barbecue house corner
     - {at: [9.2, 12.3], height: 2.3}     # shower post
+  lines:                         # straight in the world, for the lens (15 clicks each)
+    - [[0, 0.5, 2.4], [0, 15, 2.4]]        # left fence top
+    - [[9.5, 0.5, 2.2], [9.5, 13.3, 2.2]]  # right fence top
+    - [[0.6, 4.6, 0], [0.6, 12.8, 0]]      # pool's left edge
+    - [[4.6, 4.6, 0], [4.6, 12.8, 0]]      # pool's right edge
+    - [[0, 4.1, 0], [9.5, 4.1, 0]]         # patio's edge
+    - [[0, 15, 2.4], [5.5, 15, 2.4]]       # back wall top
   noise: 0.02                    # tape error, metres
-  click: 0.0015                  # error reading the image
+  click: 0.0008                  # error reading the image (calibrate's page has a loupe)
 
 zones:
   pool:

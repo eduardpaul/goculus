@@ -99,8 +99,11 @@ type Post struct {
 type Marks struct {
 	Ground    []P2       `yaml:"ground"`    // ground points (tile corners, pool corners)
 	Verticals []Vertical `yaml:"verticals"` // things of known height (wall corners, posts)
-	Noise     float64    `yaml:"noise"`     // measuring error, metres (σ)
-	Click     float64    `yaml:"click"`     // image reading error, fraction of the image (σ)
+	// Lines are things straight in the world (fence tops, pool edges), from one end to the
+	// other (x, y, z), for the lens: the installer clicks 15 points along each.
+	Lines [][2][3]float64 `yaml:"lines"`
+	Noise float64         `yaml:"noise"` // measuring error, metres (σ)
+	Click float64         `yaml:"click"` // image reading error, fraction of the image (σ)
 }
 
 // Vertical is a vertical edge of known height standing at At.
@@ -168,6 +171,7 @@ type Camera struct {
 	Width  int       `yaml:"width"`
 	Height int       `yaml:"height"`
 	K1     float64   `yaml:"k1"` // radial distortion (negative: barrel)
+	K2     float64   `yaml:"k2"` // radial distortion, r⁴ term
 
 	fwd, right, up Vec3
 	f              float64 // focal length, pixels
@@ -198,7 +202,8 @@ func (c *Camera) Project(p Vec3) (x, y, depth float64, ok bool) {
 		return 0, 0, zc, false
 	}
 	xn, yn := d.Dot(c.right)/zc, -d.Dot(c.up)/zc
-	k := 1 + c.K1*(xn*xn+yn*yn)
+	r2 := xn*xn + yn*yn
+	k := 1 + c.K1*r2 + c.K2*r2*r2
 	return (float64(c.Width)/2 + c.f*xn*k) / float64(c.Width),
 		(float64(c.Height)/2 + c.f*yn*k) / float64(c.Height), zc, true
 }
@@ -208,7 +213,8 @@ func (c *Camera) Ray(px, py float64) Vec3 {
 	xd, yd := (px-float64(c.Width)/2)/c.f, (py-float64(c.Height)/2)/c.f
 	xn, yn := xd, yd
 	for range 6 { // undistort by fixed-point iteration
-		k := 1 + c.K1*(xn*xn+yn*yn)
+		r2 := xn*xn + yn*yn
+		k := 1 + c.K1*r2 + c.K2*r2*r2
 		xn, yn = xd/k, yd/k
 	}
 	return c.fwd.Add(c.right.Mul(xn)).Sub(c.up.Mul(yn)).Norm()

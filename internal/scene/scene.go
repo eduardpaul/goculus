@@ -27,6 +27,8 @@ type Scene struct {
 	ground   *geom.Homography
 	front    float64         // the sign of ground.Side on the calibration marks (this side of the horizon)
 	metro    *geom.Metrology // heights (ground + verticals)
+	lens     *geom.Lens      // nil: none
+	lensFit  geom.LensFit
 	objects  map[int]*object
 	gone     []gone // people whose tracks ended recently (continuation)
 	zones    []*zone
@@ -41,11 +43,14 @@ func New(cfg Config) (*Scene, error) {
 		return nil, fmt.Errorf("scene %s: %w", cfg.Cam, err)
 	}
 	s := &Scene{cfg: cfg, labels: labelSet(cfg.Labels), objects: map[int]*object{}}
+	if s.lens, s.lensFit, err = cfg.Lens.Build(cfg.Aspect); err != nil {
+		return nil, fmt.Errorf("scene %s: lens: %w", cfg.Cam, err)
+	}
 	if len(cfg.Ground) > 0 {
 		src := make([]geom.Point, len(cfg.Ground))
 		dst := make([]geom.Point, len(cfg.Ground))
 		for i, g := range cfg.Ground {
-			src[i], dst[i] = g.Image, g.Ground
+			src[i], dst[i] = s.lens.Undistort(g.Image), g.Ground
 		}
 		h, rms, err := geom.FitHomography(src, dst)
 		if err != nil {
@@ -55,9 +60,13 @@ func New(cfg Config) (*Scene, error) {
 			return nil, fmt.Errorf("scene %s: ground points disagree by %.2f m (rms): check them", cfg.Cam, rms)
 		}
 		s.ground = &h
-		s.front = math.Copysign(1, h.Side(cfg.Ground[0].Image))
+		s.front = math.Copysign(1, h.Side(src[0]))
 		if len(cfg.Verticals) > 0 {
-			m, back, err := geom.NewMetrology(h, cfg.Aspect, cfg.Verticals)
+			refs := make([]geom.VerticalRef, len(cfg.Verticals))
+			for i, v := range cfg.Verticals {
+				refs[i] = geom.VerticalRef{Bottom: s.lens.Undistort(v.Bottom), Top: s.lens.Undistort(v.Top), Height: v.Height}
+			}
+			m, back, err := geom.NewMetrology(h, cfg.Aspect, refs)
 			if err != nil {
 				return nil, fmt.Errorf("scene %s: verticals: %w", cfg.Cam, err)
 			}
@@ -487,11 +496,19 @@ func (s *Scene) nearest(p *point) (best float64, id int, eta *float64) {
 // toGround maps an image point to the ground; false at or beyond the horizon (there the
 // homography mirrors points to places that aren't real) or without calibration.
 func (s *Scene) toGround(p geom.Point) (geom.Point, bool) {
-	if s.ground == nil || s.ground.Side(p)*s.front <= 0 {
+	if s.ground == nil {
+		return geom.Point{}, false
+	}
+	p = s.lens.Undistort(p)
+	if s.ground.Side(p)*s.front <= 0 {
 		return geom.Point{}, false
 	}
 	return s.ground.Apply(p)
 }
+
+// Lens is the camera's lens (nil: none) and, when fitted from lines, how straight they came
+// out (for calibrate).
+func (s *Scene) Lens() (*geom.Lens, geom.LensFit) { return s.lens, s.lensFit }
 
 // edgeMargin is how close to the image's top or bottom edge a box may reach and still be
 // measured: closer, the box is probably cut (a head above the frame, feet below it).
@@ -506,7 +523,9 @@ func (s *Scene) height(b detect.Det) float64 {
 		return 0
 	}
 	cx := float64(b.X1+b.X2) / 2
-	return s.metro.HeightToRow(geom.Point{X: cx, Y: float64(b.Y2)}, float64(b.Y1))
+	foot := s.lens.Undistort(geom.Point{X: cx, Y: float64(b.Y2)})
+	top := s.lens.Undistort(geom.Point{X: cx, Y: float64(b.Y1)})
+	return s.metro.HeightToRow(foot, top.Y)
 }
 
 // place maps an image point to where distances are measured: the ground, or image

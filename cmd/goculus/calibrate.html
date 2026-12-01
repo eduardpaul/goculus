@@ -1,0 +1,316 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>goculus calibration</title>
+<style>
+  :root { color-scheme: light dark; --bg: #f6f6f4; --fg: #1d1d1b; --muted: #6b6b66; --panel: #ffffff;
+    --line: #d9d9d4; --accent: #0b6bcb; --mark: #e0a800; --vert: #e8731c; --lens: #0aa6c2; --bad: #c62828; }
+  @media (prefers-color-scheme: dark) { :root { --bg: #1b1c1e; --fg: #e9e9e6; --muted: #9a9a94; --panel: #242527;
+    --line: #3a3b3e; --accent: #5aa7ff; } }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.45 system-ui, sans-serif; background: var(--bg); color: var(--fg);
+    display: grid; grid-template-columns: 1fr 360px; grid-template-rows: auto 1fr; height: 100vh; }
+  header { grid-column: 1 / 3; display: flex; gap: 6px; align-items: center; padding: 8px 12px;
+    border-bottom: 1px solid var(--line); background: var(--panel); flex-wrap: wrap; }
+  header h1 { font-size: 15px; margin: 0 12px 0 0; }
+  button { font: inherit; padding: 5px 10px; border: 1px solid var(--line); border-radius: 6px;
+    background: var(--panel); color: var(--fg); cursor: pointer; }
+  button[aria-pressed="true"] { background: var(--accent); color: #fff; border-color: var(--accent); }
+  button:disabled { opacity: .5; cursor: default; }
+  .sep { width: 1px; height: 22px; background: var(--line); margin: 0 4px; }
+  #hint { color: var(--muted); margin-left: 8px; flex: 1 1 0; min-width: 0; white-space: nowrap; overflow: hidden;
+    text-overflow: ellipsis; }
+  #stage { position: relative; overflow: hidden; background: #000; cursor: crosshair; }
+  #view { position: absolute; inset: 0; width: 100%; height: 100%; }
+  #loupe { position: absolute; right: 10px; bottom: 10px; width: 180px; height: 180px; border: 2px solid #fff;
+    border-radius: 6px; background: #000; pointer-events: none; }
+  aside { overflow: auto; padding: 10px 12px; border-left: 1px solid var(--line); background: var(--panel); }
+  aside h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin: 14px 0 6px; }
+  aside h2:first-child { margin-top: 0; }
+  .item { display: flex; gap: 6px; align-items: center; padding: 3px 0; }
+  .item .tag { width: 30px; font-weight: 600; }
+  .item input { width: 64px; font: inherit; padding: 2px 4px; border: 1px solid var(--line); border-radius: 4px;
+    background: var(--bg); color: var(--fg); }
+  .item .x { margin-left: auto; padding: 0 7px; }
+  .item.sel { background: color-mix(in srgb, var(--accent) 15%, transparent); border-radius: 4px; }
+  .muted { color: var(--muted); }
+  pre, textarea { width: 100%; font: 12px/1.4 ui-monospace, monospace; background: var(--bg); color: var(--fg);
+    border: 1px solid var(--line); border-radius: 6px; padding: 8px; white-space: pre-wrap; }
+  textarea { height: 180px; resize: vertical; }
+  .err { color: var(--bad); }
+</style>
+</head>
+<body>
+<header>
+  <h1>goculus · <span id="cam">camera</span></h1>
+  <button data-mode="mark" aria-pressed="true" title="M">Ground marks</button>
+  <button data-mode="vertical" title="H">Heights</button>
+  <button data-mode="line" title="L">Straight lines</button>
+  <button data-mode="delete" title="D">Delete</button>
+  <span class="sep"></span>
+  <button id="endline" title="Enter">End line</button>
+  <button id="undo" title="Ctrl+Z">Undo</button>
+  <span class="sep"></span>
+  <button id="preview" title="P">Preview</button>
+  <button id="toggle" title="Space" disabled>Show preview</button>
+  <button id="snap">New picture</button>
+  <button id="reload">Reload from config</button>
+  <span id="hint"></span>
+</header>
+<div id="stage">
+  <canvas id="view"></canvas>
+  <canvas id="loupe" width="180" height="180"></canvas>
+</div>
+<aside>
+  <h2>Ground marks <span class="muted" id="nmarks"></span></h2>
+  <div class="muted">Points on the ground whose position you measured, in metres from one origin
+    (5 or more, spread out, near the corners of the area that matters).</div>
+  <div id="marks"></div>
+  <h2>Heights <span class="muted" id="nverts"></span></h2>
+  <div class="muted">Something vertical of known height standing on the ground: click its foot, then its top
+    (2 or more: fence posts, corners, door frames).</div>
+  <div id="verts"></div>
+  <h2>Straight lines <span class="muted" id="nlines"></span></h2>
+  <div class="muted">Edges straight in the world (fence tops, pool edges, tile joints): ~15 points along each,
+    4 or more lines, spread over the picture. Zoom in (wheel) to click exactly on the edge.</div>
+  <div id="lines"></div>
+  <h2>Result</h2>
+  <pre id="report" class="muted">Preview draws the calibration on the picture (green grid on the ground, poles 1.7 m tall, lines straightened) and checks it.</pre>
+  <h2>YAML for cameras.<span id="cam2">camera</span></h2>
+  <textarea id="yaml" readonly></textarea>
+  <button id="copy">Copy</button>
+</aside>
+<script>
+"use strict";
+const $ = s => document.querySelector(s);
+const view = $("#view"), ctx = view.getContext("2d"), loupe = $("#loupe"), lctx = loupe.getContext("2d");
+const snapshot = new Image(), previewImg = new Image();
+let cam = "camera", W = 1, H = 1;
+let data = { ground: [], verticals: [], lines: [] };
+let mode = "mark", currentLine = null, pendingBottom = null, showPreview = false, hasPreview = false;
+let scale = 1, ox = 0, oy = 0, mouse = null, drag = null, history = [];
+const store = () => localStorage.setItem("goculus-calib-" + cam, JSON.stringify(data));
+
+// --- view: zoom and pan; image pixels ↔ screen ---
+function fit() {
+  const r = view.getBoundingClientRect();
+  view.width = r.width * devicePixelRatio; view.height = r.height * devicePixelRatio;
+  scale = Math.min(view.width / W, view.height / H); ox = (view.width - W * scale) / 2; oy = (view.height - H * scale) / 2;
+  draw();
+}
+const toImg = (sx, sy) => [(sx * devicePixelRatio - ox) / scale, (sy * devicePixelRatio - oy) / scale];
+const toScr = (x, y) => [x * scale + ox, y * scale + oy];
+const norm = ([x, y]) => [+(x / W).toFixed(4), +(y / H).toFixed(4)];
+const px = ([x, y]) => [x * W, y * H];
+
+// --- drawing ---
+function dot(p, color, r = 4) {
+  const [x, y] = toScr(...px(p));
+  ctx.beginPath(); ctx.arc(x, y, r * devicePixelRatio, 0, 7); ctx.fillStyle = color; ctx.fill();
+  ctx.lineWidth = devicePixelRatio; ctx.strokeStyle = "#000"; ctx.stroke();
+}
+function label(p, text, color) {
+  const [x, y] = toScr(...px(p));
+  ctx.font = `${12 * devicePixelRatio}px system-ui`; const w = ctx.measureText(text).width;
+  ctx.fillStyle = "rgba(0,0,0,.65)"; ctx.fillRect(x + 6 * devicePixelRatio, y - 16 * devicePixelRatio, w + 8 * devicePixelRatio, 16 * devicePixelRatio);
+  ctx.fillStyle = color; ctx.fillText(text, x + 10 * devicePixelRatio, y - 4 * devicePixelRatio);
+}
+function seg(a, b, color, width = 2) {
+  const [x1, y1] = toScr(...px(a)), [x2, y2] = toScr(...px(b));
+  ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.lineWidth = width * devicePixelRatio; ctx.strokeStyle = color; ctx.stroke();
+}
+const css = v => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
+function draw() {
+  ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.fillStyle = "#000"; ctx.fillRect(0, 0, view.width, view.height);
+  const img = showPreview && hasPreview ? previewImg : snapshot;
+  if (img.complete && img.naturalWidth) ctx.drawImage(img, ox, oy, W * scale, H * scale);
+  if (!(showPreview && hasPreview)) {
+    data.lines.forEach((ln, i) => {
+      for (let k = 1; k < ln.length; k++) seg(ln[k - 1], ln[k], css("--lens"), 1);
+      ln.forEach(p => dot(p, css("--lens"), 3));
+      if (ln.length) label(ln[0], "L" + (i + 1), css("--lens"));
+    });
+    data.verticals.forEach((v, i) => { seg(v.bottom, v.top, css("--vert"), 3); dot(v.bottom, css("--vert")); dot(v.top, css("--vert"), 3);
+      label(v.top, `V${i + 1} ${v.height} m`, css("--vert")); });
+    data.ground.forEach((g, i) => { dot(g.image, css("--mark"), 5); label(g.image, `${String.fromCharCode(65 + i)} (${g.ground[0]}, ${g.ground[1]})`, css("--mark")); });
+    if (pendingBottom) dot(pendingBottom, "#fff", 5);
+  }
+  drawLoupe();
+}
+function drawLoupe() {
+  lctx.fillStyle = "#000"; lctx.fillRect(0, 0, 180, 180);
+  if (!mouse || !snapshot.naturalWidth) { loupe.style.display = "none"; return; }
+  loupe.style.display = "";
+  const z = 6, [x, y] = mouse; // image pixels
+  lctx.imageSmoothingEnabled = false;
+  lctx.drawImage(snapshot, x - 90 / z, y - 90 / z, 180 / z, 180 / z, 0, 0, 180, 180);
+  lctx.strokeStyle = "#ff3b30"; lctx.lineWidth = 1;
+  lctx.beginPath(); lctx.moveTo(90, 0); lctx.lineTo(90, 80); lctx.moveTo(90, 100); lctx.lineTo(90, 180);
+  lctx.moveTo(0, 90); lctx.lineTo(80, 90); lctx.moveTo(100, 90); lctx.lineTo(180, 90); lctx.stroke();
+}
+
+// --- lists ---
+function lists() {
+  $("#nmarks").textContent = `(${data.ground.length})`; $("#nverts").textContent = `(${data.verticals.length})`;
+  $("#nlines").textContent = `(${data.lines.length})`;
+  $("#marks").innerHTML = ""; data.ground.forEach((g, i) => {
+    const d = row(String.fromCharCode(65 + i), () => { data.ground.splice(i, 1); changed(); });
+    d.prepend(); d.insertBefore(num(g.ground[0], v => { g.ground[0] = v; changed(false); }, "x m"), d.lastChild);
+    d.insertBefore(num(g.ground[1], v => { g.ground[1] = v; changed(false); }, "y m"), d.lastChild);
+    $("#marks").append(d);
+  });
+  $("#verts").innerHTML = ""; data.verticals.forEach((v, i) => {
+    const d = row("V" + (i + 1), () => { data.verticals.splice(i, 1); changed(); });
+    d.insertBefore(num(v.height, x => { v.height = x; changed(false); }, "m"), d.lastChild);
+    $("#verts").append(d);
+  });
+  $("#lines").innerHTML = ""; data.lines.forEach((ln, i) => {
+    const d = row("L" + (i + 1), () => { data.lines.splice(i, 1); if (currentLine === ln) currentLine = null; changed(); });
+    const s = document.createElement("span"); s.className = ln.length < 10 ? "err" : "muted";
+    s.textContent = `${ln.length} points` + (ln === currentLine ? " (adding)" : ""); d.insertBefore(s, d.lastChild);
+    if (ln === currentLine) d.classList.add("sel");
+    $("#lines").append(d);
+  });
+}
+function row(tag, del) {
+  const d = document.createElement("div"); d.className = "item";
+  const t = document.createElement("span"); t.className = "tag"; t.textContent = tag; d.append(t);
+  const x = document.createElement("button"); x.className = "x"; x.textContent = "×"; x.title = "delete"; x.onclick = del; d.append(x);
+  return d;
+}
+function num(v, set, unit) {
+  const w = document.createElement("label"); const i = document.createElement("input");
+  i.type = "number"; i.step = "0.01"; i.value = v; i.onchange = () => set(+i.value);
+  w.append(i, " " + unit); return w;
+}
+function changed(relist = true) { store(); if (relist) lists(); draw(); }
+
+// --- modes ---
+const hints = {
+  mark: "Click a ground mark, then type its position in metres.",
+  vertical: "Click the foot of something of known height, then its top.",
+  line: "Click ~15 points along one straight edge; Enter (or End line) for the next line.",
+  delete: "Click a point to delete it.",
+};
+function setMode(m) {
+  mode = m; pendingBottom = null; if (m !== "line") currentLine = null;
+  document.querySelectorAll("[data-mode]").forEach(b => b.setAttribute("aria-pressed", b.dataset.mode === m));
+  $("#hint").textContent = hints[m]; lists(); draw();
+}
+document.querySelectorAll("[data-mode]").forEach(b => b.onclick = () => setMode(b.dataset.mode));
+
+function nearest(p, maxPx = 10) {
+  let best = null, bd = maxPx;
+  const consider = (q, del, move) => { const [a, b] = px(q), [c, d] = px(p); const dist = Math.hypot(a - c, b - d) * scale / devicePixelRatio;
+    if (dist < bd) { bd = dist; best = { del, move }; } };
+  data.ground.forEach((g, i) => consider(g.image, () => data.ground.splice(i, 1), q => g.image = q));
+  data.verticals.forEach((v, i) => { consider(v.bottom, () => data.verticals.splice(i, 1), q => v.bottom = q);
+    consider(v.top, () => data.verticals.splice(i, 1), q => v.top = q); });
+  data.lines.forEach((ln, i) => ln.forEach((q, k) => consider(q, () => { ln.splice(k, 1); if (!ln.length) data.lines.splice(i, 1); }, r => ln[k] = r)));
+  return best;
+}
+function click(p) {
+  if (mode === "delete") { const n = nearest(p); if (n) { n.del(); changed(); } return; }
+  if (mode === "mark") {
+    const s = prompt("Ground position of this mark in metres: x, y", "");
+    if (!s) return;
+    const [x, y] = s.split(/[,; ]+/).map(Number);
+    if (!isFinite(x) || !isFinite(y)) { alert("Two numbers, e.g. 3.5, 4.1"); return; }
+    data.ground.push({ image: p, ground: [x, y] }); history.push(() => data.ground.pop());
+  } else if (mode === "vertical") {
+    if (!pendingBottom) { pendingBottom = p; draw(); return; }
+    const s = prompt("Height in metres (from the ground to the point you clicked)", "");
+    const h = parseFloat((s || "").replace(",", "."));
+    const bottom = pendingBottom; pendingBottom = null;
+    if (!(h > 0)) { draw(); return; }
+    data.verticals.push({ bottom, top: p, height: h }); history.push(() => data.verticals.pop());
+  } else if (mode === "line") {
+    if (!currentLine) { currentLine = []; data.lines.push(currentLine); }
+    const ln = currentLine; ln.push(p); history.push(() => { ln.pop(); if (!ln.length) { data.lines.splice(data.lines.indexOf(ln), 1); if (currentLine === ln) currentLine = null; } });
+  }
+  changed();
+}
+function endLine() { currentLine = null; lists(); draw(); }
+$("#endline").onclick = endLine;
+$("#undo").onclick = () => { const u = history.pop(); if (u) { u(); changed(); } };
+
+// --- mouse: click, drag a point, wheel zoom, right/middle-drag or shift-drag pan ---
+view.addEventListener("contextmenu", e => e.preventDefault());
+view.addEventListener("mousedown", e => {
+  const p = toImg(e.offsetX, e.offsetY);
+  if (e.button !== 0 || e.shiftKey) { drag = { pan: true, x: e.offsetX, y: e.offsetY }; return; }
+  const n = mode !== "delete" ? nearest(norm(p), 6) : null;
+  drag = { x: e.offsetX, y: e.offsetY, moved: false, point: n };
+});
+view.addEventListener("mousemove", e => {
+  mouse = toImg(e.offsetX, e.offsetY);
+  if (drag && drag.pan) { ox += (e.offsetX - drag.x) * devicePixelRatio; oy += (e.offsetY - drag.y) * devicePixelRatio; drag.x = e.offsetX; drag.y = e.offsetY; }
+  else if (drag && (Math.abs(e.offsetX - drag.x) + Math.abs(e.offsetY - drag.y) > 3)) {
+    drag.moved = true; if (drag.point) { drag.point.move(norm(mouse)); store(); }
+  }
+  draw();
+});
+view.addEventListener("mouseup", e => {
+  const d = drag; drag = null; if (!d || d.pan) return;
+  if (!d.moved) click(norm(toImg(e.offsetX, e.offsetY))); else changed();
+});
+view.addEventListener("mouseleave", () => { mouse = null; drag = null; draw(); });
+view.addEventListener("wheel", e => {
+  e.preventDefault();
+  const f = Math.exp(-e.deltaY * 0.0015), sx = e.offsetX * devicePixelRatio, sy = e.offsetY * devicePixelRatio;
+  const min = Math.min(view.width / W, view.height / H);
+  const ns = Math.max(min, Math.min(min * 16, scale * f));
+  ox = sx - (sx - ox) * ns / scale; oy = sy - (sy - oy) * ns / scale; scale = ns; draw();
+}, { passive: false });
+document.addEventListener("keydown", e => {
+  if (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA") return;
+  if (e.key === "Enter") endLine();
+  else if ((e.ctrlKey || e.metaKey) && e.key === "z") $("#undo").click();
+  else if (e.key === "Escape") { pendingBottom = null; endLine(); }
+  else if (e.key === " ") { e.preventDefault(); if (hasPreview) $("#toggle").click(); }
+  else if (e.key === "0") fit();
+  else ({ m: "mark", h: "vertical", l: "line", d: "delete" })[e.key] && setMode(({ m: "mark", h: "vertical", l: "line", d: "delete" })[e.key]);
+  if (e.key === "p") $("#preview").click();
+});
+
+// --- server ---
+$("#preview").onclick = async () => {
+  $("#report").textContent = "…"; $("#report").className = "muted";
+  const r = await fetch("api/preview", { method: "POST", body: JSON.stringify(data) });
+  const j = await r.json();
+  $("#yaml").value = j.yaml || "";
+  $("#report").textContent = (j.error ? "Error: " + j.error + "\n\n" : "") + (j.report || "");
+  $("#report").className = j.error ? "err" : "";
+  if (j.image) { previewImg.onload = () => { hasPreview = true; showPreview = true; $("#toggle").disabled = false;
+    $("#toggle").textContent = "Show clicks"; draw(); }; previewImg.src = j.image; }
+};
+$("#toggle").onclick = () => { showPreview = !showPreview; $("#toggle").textContent = showPreview ? "Show clicks" : "Show preview"; draw(); };
+$("#copy").onclick = () => { $("#yaml").select(); navigator.clipboard?.writeText($("#yaml").value); };
+$("#snap").onclick = async () => { $("#hint").textContent = "Grabbing a new picture…"; await fetch("snapshot", { method: "POST" });
+  snapshot.src = "snapshot.jpg?" + Date.now(); };
+async function loadConfig(force) {
+  const j = await (await fetch("api/calibration")).json();
+  cam = j.camera; $("#cam").textContent = cam; $("#cam2").textContent = cam; document.title = "goculus calibration · " + cam;
+  const saved = localStorage.getItem("goculus-calib-" + cam);
+  data = !force && saved ? JSON.parse(saved) : j.calibration;
+  data.ground ||= []; data.verticals ||= []; data.lines ||= [];
+  history = []; currentLine = null; changed();
+}
+$("#reload").onclick = () => { if (confirm("Replace the clicks with what the config has?")) loadConfig(true); };
+snapshot.onload = () => { W = snapshot.naturalWidth; H = snapshot.naturalHeight; fit(); setMode(mode); };
+// Refit whenever the picture's area changes size (window, toolbar wrapping), keeping the
+// point under the centre where it was.
+new ResizeObserver(() => {
+  if (!snapshot.naturalWidth) return;
+  const r = view.getBoundingClientRect();
+  const c = toImg(r.width / 2, r.height / 2), was = scale / Math.min(view.width / W, view.height / H);
+  view.width = r.width * devicePixelRatio; view.height = r.height * devicePixelRatio;
+  scale = Math.min(view.width / W, view.height / H) * was;
+  ox = view.width / 2 - c[0] * scale; oy = view.height / 2 - c[1] * scale; draw();
+}).observe($("#stage"));
+loadConfig(false).then(() => { snapshot.src = "snapshot.jpg"; });
+</script>
+</body>
+</html>

@@ -100,6 +100,7 @@ type Camera struct {
 	Ignore    []Polygon          `yaml:"ignore"`
 	Ground    []GroundRef        `yaml:"ground"`
 	Verticals []VerticalRef      `yaml:"verticals"`
+	Lens      Lens               `yaml:"lens"`
 	Motion    Motion             `yaml:"motion"`
 	Zones     map[string]Zone    `yaml:"zones"`
 	Points    map[string]Point   `yaml:"points"`
@@ -127,6 +128,14 @@ func (pg Polygon) Geom() geom.Polygon {
 type GroundRef struct {
 	Image  XY `yaml:"image"`
 	Ground XY `yaml:"ground"`
+}
+
+// Lens is a camera's lens distortion: lines (image points along things straight in the
+// world: fence tops, pool edges, tile joints), or its coefficients.
+type Lens struct {
+	Lines []Polygon `yaml:"lines"`
+	K1    float64   `yaml:"k1"`
+	K2    float64   `yaml:"k2"`
 }
 
 // VerticalRef is something of known height standing on the ground (a wall corner, a
@@ -353,6 +362,10 @@ func (c Camera) Scene(name string, aspect float64) scene.Config {
 	}
 	for _, g := range c.Ground {
 		sc.Ground = append(sc.Ground, scene.GroundRef{Image: g.Image.Point(), Ground: g.Ground.Point()})
+	}
+	sc.Lens = scene.LensConfig{K1: c.Lens.K1, K2: c.Lens.K2}
+	for _, ln := range c.Lens.Lines {
+		sc.Lens.Lines = append(sc.Lens.Lines, ln.Geom())
 	}
 	for _, v := range c.Verticals {
 		sc.Verticals = append(sc.Verticals, geom.VerticalRef{Bottom: v.Bottom.Point(), Top: v.Top.Point(), Height: float64(v.Height)})

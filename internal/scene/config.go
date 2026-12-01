@@ -28,10 +28,34 @@ type Config struct {
 	// Verticals: things of known height standing on the ground (2 or more is best). With
 	// Ground, people's heights are measured (see geom.Metrology).
 	Verticals []geom.VerticalRef
+	// Lens: the camera's lens distortion, applied to every image point before the ground
+	// calibration and the heights (marks and verticals included).
+	Lens LensConfig
 
 	Motion Motion
 	Zones  []ZoneConfig
 	Points []PointConfig
+}
+
+// LensConfig gives the lens by straight lines (image points along things straight in
+// the world: 2 or more lines of 3 or more points; 4+ lines of ~15 points fit it well), or
+// by its coefficients.
+type LensConfig struct {
+	Lines  [][]geom.Point
+	K1, K2 float64 // used when there are no Lines
+}
+
+// Build fits or makes the lens (nil when none is configured). aspect is the image's
+// width/height.
+func (lc LensConfig) Build(aspect float64) (*geom.Lens, geom.LensFit, error) {
+	switch {
+	case len(lc.Lines) > 0:
+		return geom.FitLens(lc.Lines, aspect, nil, nil)
+	case lc.K1 != 0 || lc.K2 != 0:
+		l, err := geom.NewLens(lc.K1, lc.K2, aspect)
+		return l, geom.LensFit{}, err
+	}
+	return nil, geom.LensFit{}, nil
 }
 
 // GroundRef pairs an image point with where it is on the ground (metres).

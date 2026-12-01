@@ -7,15 +7,22 @@ package main
 //   - with ground marks (cameras.<cam>.ground): the projected ground grid (1 m), which
 //     must lie on the ground's own lines (tile joints, kerbs), each mark with how far off
 //     it is, and the fit error;
+//   - the lens's straight lines, as clicked and as fitted (cyan), the grid bent like the
+//     camera sees it;
+//   - things of known height, with what they measure back, and 1.7 m poles on the marks;
 //   - the zones and points.
 //
 //	goculus calibrate -config config.yaml -cam backyard=rtsp://127.0.0.1:8554/backyard
+//
+// With -serve :8099 it serves a page instead (calibrate_serve.go): click the marks,
+// heights and lines on the picture, see this same drawing live, copy the YAML.
 
 import (
 	"context"
 	"errors"
 	"flag"
 	"fmt"
+	"image"
 	"image/jpeg"
 	"io"
 	"math"
@@ -38,6 +45,7 @@ func calibrate(ctx context.Context, args []string, stdout, stderr io.Writer) err
 	out := fs.String("out", "", "image to write (default <name>-calibration.jpg)")
 	step := fs.Float64("grid", 1, "metres between ground grid lines")
 	ffmpeg := fs.String("ffmpeg", "ffmpeg", "ffmpeg binary")
+	serve := fs.String("serve", "", "serve a page to click the calibration on the camera's picture at this address (e.g. :8099)")
 	if err := fs.Parse(args); err != nil {
 		return fmt.Errorf("%w: %w", errUsage, err)
 	}
@@ -56,6 +64,9 @@ func calibrate(ctx context.Context, args []string, stdout, stderr io.Writer) err
 	if *out == "" {
 		*out = name + "-calibration.jpg"
 	}
+	if *serve != "" {
+		return serveCalibration(ctx, *serve, &calibServer{name: name, url: url, ffmpeg: *ffmpeg, cam: cam, step: *step}, stdout)
+	}
 
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
@@ -65,26 +76,10 @@ func calibrate(ctx context.Context, args []string, stdout, stderr io.Writer) err
 	}
 	b := img.Bounds()
 	sc := cam.Scene(name, float64(b.Dx())/float64(b.Dy()))
-	c := overlay.New(img)
-	imageGrid(c, len(sc.Ground) == 0)
-
-	var g *ground
-	if len(sc.Ground) > 0 {
-		if g, err = fitGround(sc.Ground); err != nil {
-			return err
-		}
-		g.draw(c, *step)
-	}
-	drawZones(c, sc, g)
-	if err := drawPoints(c, sc, g); err != nil {
+	var rep strings.Builder
+	c, err := render(img, name, sc, *step, &rep, *out)
+	if err != nil {
 		return err
-	}
-	var v *verticals
-	if g != nil && len(sc.Verticals) > 0 {
-		if v, err = checkVerticals(g, sc); err != nil {
-			return err
-		}
-		v.draw(c, g)
 	}
 
 	f, err := os.OpenFile(*out, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o640)
@@ -94,9 +89,44 @@ func calibrate(ctx context.Context, args []string, stdout, stderr io.Writer) err
 	if err := errors.Join(jpeg.Encode(f, c, &jpeg.Options{Quality: 90}), f.Close()); err != nil {
 		return err
 	}
-	report(stdout, name, *out, b.Dx(), b.Dy(), g)
-	v.report(stdout, g)
+	fmt.Fprint(stdout, rep.String())
 	return nil
+}
+
+// render draws the camera's calibration on img and writes what it found to w (out names
+// where the image goes, for the report).
+func render(img image.Image, name string, sc scene.Config, step float64, w io.Writer, out string) (*overlay.Canvas, error) {
+	b := img.Bounds()
+	c := overlay.New(img)
+	imageGrid(c, len(sc.Ground) == 0)
+
+	lens, lensFit, err := sc.Lens.Build(sc.Aspect)
+	if err != nil {
+		return nil, fmt.Errorf("lens: %w", err)
+	}
+	drawLines(c, sc.Lens.Lines, lens)
+	var g *ground
+	if len(sc.Ground) > 0 {
+		if g, err = fitGround(sc.Ground, lens); err != nil {
+			return nil, err
+		}
+		g.draw(c, step)
+	}
+	drawZones(c, sc, g)
+	if err := drawPoints(c, sc, g); err != nil {
+		return nil, err
+	}
+	var v *verticals
+	if g != nil && len(sc.Verticals) > 0 {
+		if v, err = checkVerticals(g, sc); err != nil {
+			return nil, err
+		}
+		v.draw(c, g)
+	}
+	report(w, name, out, b.Dx(), b.Dy(), g)
+	reportLens(w, lens, lensFit, b.Dy())
+	v.report(w, g)
+	return c, nil
 }
 
 // imageGrid draws lines every 0.1 of the image, to read mark positions. Without ground
@@ -120,6 +150,7 @@ func imageGrid(c *overlay.Canvas, main bool) {
 
 // ground is a fitted calibration: image → ground and back.
 type ground struct {
+	lens      *geom.Lens // nil: none; the homographies work on undistorted points
 	refs      []scene.GroundRef
 	toGround  geom.Homography
 	toImage   geom.Homography
@@ -127,10 +158,10 @@ type ground struct {
 	frontSign float64 // sign of toImage's denominator on the camera's side
 }
 
-func fitGround(refs []scene.GroundRef) (*ground, error) {
+func fitGround(refs []scene.GroundRef, lens *geom.Lens) (*ground, error) {
 	img, gnd := make([]geom.Point, len(refs)), make([]geom.Point, len(refs))
 	for i, r := range refs {
-		img[i], gnd[i] = r.Image, r.Ground
+		img[i], gnd[i] = lens.Undistort(r.Image), r.Ground
 	}
 	toGround, rms, err := geom.FitHomography(img, gnd)
 	if err != nil {
@@ -140,7 +171,7 @@ func fitGround(refs []scene.GroundRef) (*ground, error) {
 	if err != nil {
 		return nil, fmt.Errorf("ground: %w", err)
 	}
-	return &ground{refs: refs, toGround: toGround, toImage: toImage, rms: rms,
+	return &ground{lens: lens, refs: refs, toGround: toGround, toImage: toImage, rms: rms,
 		frontSign: math.Copysign(1, toImage.Side(gnd[0]))}, nil
 }
 
@@ -149,7 +180,11 @@ func (g *ground) image(p geom.Point) (geom.Point, bool) {
 	if g.toImage.Side(p)*g.frontSign <= 0 {
 		return geom.Point{}, false
 	}
-	return g.toImage.Apply(p)
+	u, ok := g.toImage.Apply(p)
+	if !ok || !g.lens.Covers(g.lens.Distort(u)) {
+		return geom.Point{}, false
+	}
+	return g.lens.Distort(u), true
 }
 
 // draw draws the ground grid around the marks, and the marks.
@@ -202,7 +237,7 @@ func (g *ground) line(c *overlay.Canvas, a, b geom.Point, label string) {
 // residual is how far (metres) a mark's image position lands from its measured ground
 // position.
 func (g *ground) residual(r scene.GroundRef) float64 {
-	p, ok := g.toGround.Apply(r.Image)
+	p, ok := g.toGround.Apply(g.lens.Undistort(r.Image))
 	if !ok {
 		return math.Inf(1)
 	}
@@ -249,7 +284,11 @@ type verticals struct {
 }
 
 func checkVerticals(g *ground, sc scene.Config) (*verticals, error) {
-	m, back, err := geom.NewMetrology(g.toGround, sc.Aspect, sc.Verticals)
+	refs := make([]geom.VerticalRef, len(sc.Verticals))
+	for i, v := range sc.Verticals {
+		refs[i] = geom.VerticalRef{Bottom: g.lens.Undistort(v.Bottom), Top: g.lens.Undistort(v.Top), Height: v.Height}
+	}
+	m, back, err := geom.NewMetrology(g.toGround, sc.Aspect, refs)
 	if err != nil {
 		return nil, err
 	}
@@ -265,10 +304,63 @@ func (v *verticals) draw(c *overlay.Canvas, g *ground) {
 		c.Text(geom.Point{X: r.Top.X + 0.008, Y: r.Top.Y}, fmt.Sprintf("V%d %.2fm, measures %.2fm", i+1, r.Height, v.back[i]), overlay.Orange)
 	}
 	for _, r := range g.refs {
-		if top, ok := v.m.Top(r.Image, 1.7); ok {
-			c.Line(r.Image, top, overlay.White, 2, 0.8)
-			c.Cross(top, overlay.White, 4)
+		foot := g.lens.Undistort(r.Image)
+		top, ok := v.m.Top(foot, 1.7)
+		if !ok {
+			continue
 		}
+		var pole []geom.Point // straight without the lens: bent like the camera sees it
+		for i := range 11 {
+			f := float64(i) / 10
+			pole = append(pole, g.lens.Distort(geom.Point{X: foot.X + f*(top.X-foot.X), Y: foot.Y + f*(top.Y-foot.Y)}))
+		}
+		c.Polyline(pole, overlay.White, 2, false)
+		c.Cross(pole[len(pole)-1], overlay.White, 4)
+	}
+}
+
+// drawLines shows the lens's straight lines as clicked (cyan dots) and, when there is a
+// lens, the straight line each was fitted to, bent back into the camera's view.
+func drawLines(c *overlay.Canvas, lines [][]geom.Point, lens *geom.Lens) {
+	for i, ln := range lines {
+		for _, p := range ln {
+			c.Dot(p, overlay.Cyan, 3)
+		}
+		if len(ln) < 2 {
+			continue
+		}
+		a, b := lens.Undistort(ln[0]), lens.Undistort(ln[len(ln)-1])
+		var bent []geom.Point
+		for k := range 41 {
+			f := float64(k) / 40
+			bent = append(bent, lens.Distort(geom.Point{X: a.X + f*(b.X-a.X), Y: a.Y + f*(b.Y-a.Y)}))
+		}
+		c.Polyline(bent, overlay.Cyan, 1, false)
+		c.Text(geom.Point{X: ln[0].X + 0.005, Y: ln[0].Y + 0.005}, fmt.Sprintf("L%d", i+1), overlay.Cyan)
+	}
+}
+
+// reportLens says what the lens is, how straight its lines came out, and whether the
+// image's corners are beyond what the model covers.
+func reportLens(w io.Writer, lens *geom.Lens, fit geom.LensFit, height int) {
+	switch {
+	case lens == nil:
+		fmt.Fprintln(w, `  no lens: a wide lens bends straight lines, and positions near the edges come out
+  off (tens of centimetres). Click 4 or more lines that are straight in the world (fence
+  tops, pool edges, tile joints), ~15 points each, spread over the image:
+  lens: {lines: [[[x, y], [x, y], …], …]}`)
+		return
+	case fit.Lines > 0:
+		fmt.Fprintf(w, "  lens: k1 %.3f k2 %.3f from %d lines: %.1f px off straight → %.1f px\n",
+			lens.K1, lens.K2, fit.Lines, float64(height)*fit.Before, float64(height)*fit.After)
+		if float64(height)*fit.After > 2 {
+			fmt.Fprintln(w, "  the lines are still more than 2 px off: check the clicks (all points on the same straight edge?)")
+		}
+	default:
+		fmt.Fprintf(w, "  lens: k1 %.3f k2 %.3f (given)\n", lens.K1, lens.K2)
+	}
+	if !lens.Covers(geom.Point{X: 0, Y: 0}) {
+		fmt.Fprintln(w, "  the image's corners are beyond what the lens model covers: positions there are guesses")
 	}
 }
 

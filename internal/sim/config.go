@@ -4,6 +4,9 @@ import (
 	"math/rand/v2"
 )
 
+// linePoints is how many points the installer clicks along each straight line.
+const linePoints = 15
+
 // Config is the goculus camera section an installer would write for this scene: the
 // calibration marks as measured (with tape and image-reading errors from Marks), the
 // zones and the points.
@@ -39,6 +42,20 @@ func (s *Scene) Config(rng *rand.Rand, cam string) map[string]any {
 			"height": round(v.Height+n(s.Marks.Noise), 2),
 		})
 	}
+	var lines [][][]float64
+	for _, l := range s.Marks.Lines {
+		var pts [][]float64
+		for i := range linePoints {
+			f := float64(i) / float64(linePoints-1)
+			v := Vec3{l[0][0] + f*(l[1][0]-l[0][0]), l[0][1] + f*(l[1][1]-l[0][1]), l[0][2] + f*(l[1][2]-l[0][2])}
+			if x, y, _, ok := c.Project(v); ok && x > 0.005 && x < 0.995 && y > 0.005 && y < 0.995 {
+				pts = append(pts, img(v))
+			}
+		}
+		if len(pts) >= 3 {
+			lines = append(lines, pts)
+		}
+	}
 	zones := map[string]any{}
 	for name, z := range s.Zones {
 		zc := map[string]any{"ground": z.Ground}
@@ -59,6 +76,9 @@ func (s *Scene) Config(rng *rand.Rand, cam string) map[string]any {
 		"labels":    []string{"person"},
 		"ground":    ground,
 		"verticals": verticals,
+	}
+	if len(lines) > 0 {
+		camCfg["lens"] = map[string]any{"lines": lines}
 	}
 	if len(zones) > 0 {
 		camCfg["zones"] = zones

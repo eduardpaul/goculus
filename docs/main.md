@@ -382,12 +382,39 @@ Two uses shaped it:
   a line: tile corners (count tiles × tile size), the corners of a lawn or patio, posts,
   chalk marks or cones measured with a tape. Four always fit exactly, so a mismeasured
   one can't show; with five or more the fit is least squares and a bad mark stands out.
+- **Lens:** a wide lens bends straight lines, and positions near the edges come out
+  tens of centimetres off (on the synthetic backyard with a strong lens: 18 cm typical,
+  51 cm worst). `lens: {lines: …}`: 4 or more lines that are straight in the world (fence
+  tops, pool edges, tile joints), ~15 points each, spread over the picture. goculus fits
+  radial distortion (K1, and K2 when it makes the lines clearly straighter) by making them
+  straight, measured in the camera's own pixels (measured after undistortion, a stronger
+  correction always looks straighter: it stretches the edges); every image point is then
+  undistorted before the ground calibration and the heights (marks and verticals
+  included). Same yard, same lens: 2.0 cm typical, 4.1 cm worst. Points per line matter
+  most: with 15 points the coefficients come out right even at 1 px clicking error;
+  with 8 points of 1 px, K1 is off by a quarter. Ground marks don't help fit the lens
+  (tested). Beyond the clicked lines the model holds to its reach (`Lens.Reach`; a
+  polynomial strong enough for a wide lens folds somewhere past the image's corners);
+  calibrate says when the corners are beyond it.
+- **The calibration page: `goculus calibrate -serve :8099 -config … -cam name=url`**
+  serves a page (embedded, no build) with the camera's picture: click ground marks (and
+  type their metres), things of known height (foot, top, height), and straight lines;
+  zoom with the wheel, a loupe shows the pixels under the cursor, points can be dragged,
+  undone and deleted; clicks are kept in the browser. **Preview** draws the result with
+  the same code as calibrate's image (grid, poles, straightened lines, the report) and
+  gives the YAML to paste under `cameras.<cam>`. In the container:
+  `docker exec goculus goculus calibrate -serve :8099 -config /config/config.yaml -cam
+  backyard=rtsp://127.0.0.1:8554/backyard` (host network: the page is on the Pi's
+  address). It runs only while the command runs.
 - **`goculus calibrate -config … -cam name=url`** grabs a frame at the camera's own size
   and draws:
   - an image grid (0.1 steps, labelled) to read the marks' image positions;
   - once `ground:` is set, the **projected 1 m ground grid** (it must lie on the ground's
     own lines: tile joints, kerbs, edges), each mark with how far off it lands in cm,
-    the zones, and each point with its radius as seen in perspective.
+    the zones, and each point with its radius as seen in perspective, all bent by the
+    lens like the camera sees them;
+  - the lens's lines as clicked and as fitted, things of known height with what they
+    measure back, and 1.7 m poles on the marks.
 
   It prints the fit error (rms) and each mark's error, and names a mark that is off by
   much more than the others. On a synthetic tiled lawn with one mark measured 10 cm
@@ -395,9 +422,12 @@ Two uses shaped it:
 - **Limits:**
   - The ground must be one plane: steps, slopes or a raised bed bend it. Split those
     into separate cameras/areas, or keep the marks on the plane where people walk.
-  - Wide-angle lenses bend straight lines; a homography can't, so errors grow towards
-    the image edges. Put marks where accuracy matters; lens undistortion (radial k1/k2
-    from a checkerboard) is a later option.
+  - Without `lens`, wide-angle lenses bend straight lines; a homography can't, so errors
+    grow towards the image edges. The lens model is radial only (no tangential
+    distortion, centre at the image centre): fine for fixed security cameras.
+  - Outside the marks' span the ground calibration extrapolates (on the synthetic yard a
+    metre in front of the nearest mark: 15–20 cm off): put marks near the corners of the
+    area that matters.
   - The foot point is the bottom of the box: good for people and pets, estimated
     (`occluded`) when the feet are hidden. Expect 10–30 cm near the camera, more far
     away.
@@ -796,6 +826,12 @@ cameras get calibrated and checked on real footage; the synthetic scene is for l
   toddler walking and crawling; an adult crouching for 30 s stays adult; the same
   without keypoints, where the crawler stays undecided), config
   parsing; to come: clip range selection.
+- **Lens** (internal/geom, internal/sim): fitted from clicked lines on mild, medium and
+  strong synthetic lenses (positions within 7.5 cm worst, the floor the noisy marks
+  allow); through config and scene, a strong lens's ground error goes from 18/51 cm to
+  2/4 cm (typical/worst; the test fails without the lens lines). The calibration page is
+  driven in headless Chromium during development (clicks in every mode, prompts, undo,
+  delete, zoom, preview); `calibrate`'s YAML round-trips through the config parser.
 - **End to end on synthetic scenes:** `TestBackyard` (internal/sim) runs the backyard
   through the simulated detector, the tracker and the scene, configured from the
   installer's (noisy) config, with three seeds, with and without pose: toddler critical before the pool, never

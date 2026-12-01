@@ -52,6 +52,12 @@ cameras:
       - {image: [0.78, 0.42], ground: [6, 9]}
       - {image: [0.21, 0.43], ground: [0, 9]}
       - {image: [0.4923, 0.6378], ground: [3, 4.5]}
+    # Lens (wide lenses bend straight lines; positions near the edges come out off): 4 or
+    # more lines straight in the world, ~15 points each. Easiest with the page:
+    # goculus calibrate -serve :8099 -config config.yaml -cam backyard=rtsp://…
+    # lens:
+    #   lines:
+    #     - [[0.05, 0.62], [0.08, 0.55], …]   # the left fence's top
     # People's heights: 2 or more vertical edges of known height standing on the ground
     # (wall corners, posts, door frames), image bottom and top.
     verticals:
