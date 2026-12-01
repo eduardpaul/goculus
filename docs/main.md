@@ -545,15 +545,14 @@ and exits.
 Docker, built on the Raspberry Pi that runs it (`Dockerfile`):
 
 ```
-docker buildx build --build-context go-hailort=../go-hailort \
-  --build-context rpi-keyring=/usr/share/keyrings \
+docker buildx build --build-context rpi-keyring=/usr/share/keyrings \
   --build-arg HAILORT_VERSION=$(dpkg-query -W -f='${Version}' hailort) \
   --target goculus-hailo -t goculus:hailo .
 ```
 
 - **Targets:** `goculus-hailo` (Hailo detector, arm64), `goculus` (no native detectors),
   `test` (`docker run` it to run both modules' tests, without `-race`).
-- **go-hailort** comes as a named build context until it is published.
+- **go-hailort** comes from the Go module proxy, at the version in `go.mod`.
 - **HailoRT** comes from Raspberry Pi's archive (`hailort=$HAILORT_VERSION`), trusted with
   the **host's keyring** (`rpi-keyring` context). The key published at
   archive.raspberrypi.com has a SHA-1 self-signature, which Debian trixie's apt rejects
@@ -575,7 +574,6 @@ docker buildx build --build-context go-hailort=../go-hailort \
     build:
       context: /path/to/goculus
       additional_contexts:
-        go-hailort: /path/to/go-hailort
         rpi-keyring: /usr/share/keyrings
       target: goculus-hailo
       args: {HAILORT_VERSION: "4.23.0"}
@@ -644,11 +642,11 @@ under 5 % of a core for 3 cameras, since it only copies) and clip encoding.
 
 ## Development
 
-- go-hailort isn't published yet. Clone it next to goculus; the (gitignored)
-  `go.work` uses both:
+- goculus requires go-hailort by version (`go.mod`). To work on both at once, clone
+  go-hailort next to goculus and add a (gitignored) `go.work`:
 
   ```
-  go 1.26
+  go 1.26.0
   use (
       .
       ../go-hailort
@@ -671,9 +669,6 @@ under 5 % of a core for 3 cameras, since it only copies) and clip encoding.
 - `goculus calibrate -config … -cam name=url` draws a camera's calibration, zones and
   points on a frame (see Calibration).
 - Only one process can open a Hailo device. Stop a running goculus before `bench`.
-- When go-hailort is published (tagged), add it to `go.mod` with `require` and turn on
-  the `go mod tidy` check in CI; until then `go mod tidy` fails, because the `hailo` tag
-  imports a module go.mod doesn't list.
 - Logging is `log/slog` (`internal/source` takes a `*slog.Logger`); `bench` prints
   human-readable lines.
 

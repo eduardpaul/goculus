@@ -2,12 +2,10 @@
 #
 # goculus images. Build on the Raspberry Pi that runs them:
 #
-#   docker buildx build --build-context go-hailort=../go-hailort \
-#     --build-context rpi-keyring=/usr/share/keyrings \
+#   docker buildx build --build-context rpi-keyring=/usr/share/keyrings \
 #     --build-arg HAILORT_VERSION=$(dpkg-query -W -f='${Version}' hailort) \
 #     --target goculus-hailo -t goculus:hailo .
 #
-# - go-hailort isn't published yet: it comes as a named build context.
 # - HailoRT comes from Raspberry Pi's archive, trusted with the host's own keyring
 #   (raspberrypi-archive-keyring). The key published at archive.raspberrypi.com still
 #   has a SHA-1 self-signature, which Debian trixie's apt rejects since February 2026.
@@ -33,11 +31,11 @@ COPY --from=rpi-apt /raspi.sources /etc/apt/sources.list.d/
 RUN apt-get update && apt-get install -y --no-install-recommends "hailort=${HAILORT_VERSION}" \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
-COPY --from=go-hailort . go-hailort/
-COPY . goculus/
-RUN printf 'go 1.26.0\n\nuse (\n\t./goculus\n\t./go-hailort\n)\n' > go.work
-WORKDIR /src/goculus
-RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \
+ENV GOWORK=off
+COPY go.mod go.sum ./
+RUN go mod download
+COPY . .
+RUN --mount=type=cache,target=/root/.cache/go-build \
     go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" -tags hailo -o /out/goculus-hailo ./cmd/goculus \
     && CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" -o /out/goculus ./cmd/goculus
 
@@ -45,7 +43,7 @@ RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache
 # doesn't run on Raspberry Pi 5 kernels).
 FROM build AS test
 RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg && rm -rf /var/lib/apt/lists/*
-CMD ["sh", "-c", "go test ./... && go vet -tags hailo ./... && cd ../go-hailort && go test ./..."]
+CMD ["sh", "-c", "go test ./... && go vet -tags hailo ./... && go test github.com/eduardpaul/go-hailort/..."]
 
 FROM debian:trixie-slim AS goculus-hailo
 ARG HAILORT_VERSION
