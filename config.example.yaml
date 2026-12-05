@@ -17,6 +17,7 @@ detector:
   # pose: /models/yolov8s_pose_h8.hef  # keypoints for people: posture, child or adult
   fps: 5                         # frames per second per camera
   decode: all                    # or keyframes (I-frames only: less CPU, 1–2 fps)
+  # stall: 20s                   # restart a camera's ffmpeg after this long without a frame
   # batch: 3                     # frames per detector call (default: number of cameras)
   # labels: [person, cat, dog]   # default: every label the cameras follow
 

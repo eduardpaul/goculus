@@ -14,7 +14,7 @@ import (
 const sample = `
 go2rtc: rtsp://127.0.0.1:8554
 mqtt: {url: tcp://127.0.0.1:1883, prefix: goculus}
-detector: {type: hailo, model: /models/yolo26m.hef, fps: 5}
+detector: {type: hailo, model: /models/yolo26m.hef, fps: 5, stall: 30s}
 track: {max_lost: 4s, gate: 9.21}
 cameras:
   front_door:
@@ -43,6 +43,9 @@ func TestParse(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if f.Detector.Stall != 30*time.Second {
+		t.Fatalf("stall %s", f.Detector.Stall)
+	}
 	if got := f.CameraNames(); len(got) != 2 || got[0] != "backyard" {
 		t.Fatalf("cameras %v", got)
 	}
@@ -63,15 +66,16 @@ func TestParse(t *testing.T) {
 func TestParseErrors(t *testing.T) {
 	t.Parallel()
 	tests := map[string]string{
-		"unknown key":   "cameras: {a: {detect: x, zonez: {}}}",
-		"bad label":     "cameras: {a: {labels: [unicorn]}}",
-		"bad polygon":   "cameras: {a: {zones: {z: {polygon: [[0,0],[1,1]]}}}}",
-		"bad duration":  "track: {max_lost: soon}",
-		"ground point":  "cameras: {a: {points: {p: {ground: [1, 1], radius: 1}}}}",
-		"negative gate": "track: {gate: -1}",
-		"topic name":    "cameras: {a: {zones: {'x/y': {polygon: [[0,0],[1,0],[1,1]]}}}}",
-		"decode":        "detector: {decode: sometimes}",
-		"two passwords": "mqtt: {password: a, password_file: /run/secrets/x}",
+		"unknown key":    "cameras: {a: {detect: x, zonez: {}}}",
+		"bad label":      "cameras: {a: {labels: [unicorn]}}",
+		"bad polygon":    "cameras: {a: {zones: {z: {polygon: [[0,0],[1,1]]}}}}",
+		"bad duration":   "track: {max_lost: soon}",
+		"ground point":   "cameras: {a: {points: {p: {ground: [1, 1], radius: 1}}}}",
+		"negative gate":  "track: {gate: -1}",
+		"topic name":     "cameras: {a: {zones: {'x/y': {polygon: [[0,0],[1,0],[1,1]]}}}}",
+		"decode":         "detector: {decode: sometimes}",
+		"negative stall": "detector: {stall: -5s}",
+		"two passwords":  "mqtt: {password: a, password_file: /run/secrets/x}",
 		"guard no person": "cameras: {a: {ground: [{image: [0.08, 0.95], ground: [0, 0]}, {image: [0.93, 0.96], ground: [6, 0]}, " +
 			"{image: [0.78, 0.42], ground: [6, 9]}, {image: [0.21, 0.43], ground: [0, 9]}], " +
 			"zones: {z: {ground: [[1,5],[3,5],[3,8]], labels: [dog], guard: {warning: {within: 1m}}}}}}",

@@ -4,6 +4,9 @@
 // them into a Size×Size RGB image and writes them raw to a pipe. Go never decodes or
 // scales: it only reads fixed-size frames. The latest frame wins; older unread ones are
 // dropped, so a slow consumer never builds up latency.
+//
+// ffmpeg is restarted when it exits, and killed (then restarted) when it stops sending
+// frames without exiting: see Config.Stall.
 package source
 
 import (
@@ -32,7 +35,25 @@ type Config struct {
 	Keyframes bool    // decode only I-frames (-skip_frame nokey)
 	FFmpeg    string  // ffmpeg binary (default "ffmpeg")
 	Logger    *slog.Logger
+
+	// Stall: ffmpeg is killed and restarted when it sends no frame for this long
+	// (default 20 s, or 5 frame intervals at a very low FPS). ffmpeg can stay connected
+	// and wait forever: when a camera behind go2rtc restarted, go2rtc had it back within
+	// a minute, but the ffmpeg reading go2rtc's restream got no frame for 16 minutes and
+	// its -timeout never fired (the session presumably wasn't idle). Keyframe-only
+	// decoding sends a frame per I-frame (every 0.5–2 s, rarely more), so 20 s is well
+	// clear of a slow stream and still short next to a camera left blind.
+	Stall time.Duration
+	// Start: how long ffmpeg may take to its first frame: connect (its own -timeout is
+	// 10 s), probe the stream and wait for an I-frame (default Stall + 20 s).
+	Start time.Duration
 }
+
+// defaultStall and startGrace give Config.Stall and Config.Start their defaults.
+const (
+	defaultStall = 20 * time.Second
+	startGrace   = 20 * time.Second
+)
 
 // Frame is one decoded, letterboxed frame. Frames are shared between goroutines and must
 // not be modified: copy RGB before changing it.
@@ -61,6 +82,8 @@ func New(cfg Config) *Source {
 	cfg.FFmpeg = cmp.Or(cfg.FFmpeg, "ffmpeg")
 	cfg.Size = cmp.Or(cfg.Size, 640)
 	cfg.FPS = cmp.Or(cfg.FPS, 5)
+	cfg.Stall = cmp.Or(cfg.Stall, max(defaultStall, time.Duration(5*float64(time.Second)/cfg.FPS)))
+	cfg.Start = cmp.Or(cfg.Start, cfg.Stall+startGrace)
 	lg := cmp.Or(cfg.Logger, slog.Default())
 	return &Source{cfg: cfg, log: lg.With("cam", cfg.Name)}
 }
@@ -86,7 +109,9 @@ func (s *Source) PID() int {
 }
 
 // Run keeps ffmpeg running until ctx ends, restarting it with backoff (1 s doubling to
-// 30 s, back to 1 s after a run of a minute or more).
+// 30 s, back to 1 s after a run of a minute or more) when it exits or stalls. A stalled
+// run lasts at least Stall, so a source that keeps stalling restarts at that pace at
+// most, and backs off like any other failure.
 func (s *Source) Run(ctx context.Context) {
 	backoff := time.Second
 	for ctx.Err() == nil {
@@ -208,7 +233,22 @@ func (s *Source) runOnce(ctx context.Context) error {
 		tail.read(stderr)
 	}()
 
-	readErr := s.readFrames(stdout, tail)
+	// The watchdog kills a stalled ffmpeg; its pipe then ends, and readFrames returns.
+	got := make(chan struct{}, 1)
+	readDone := make(chan struct{})
+	var stalled error
+	watchDone := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		stalled = s.watch(got, readDone, func() { _ = cmd.Process.Kill() })
+	}()
+
+	readErr := s.readFrames(stdout, tail, got)
+	close(readDone)
+	<-watchDone
+	if stalled != nil {
+		readErr = stalled // rather than the "read frame: EOF" it caused
+	}
 	// Stop ffmpeg if it is still running (a read error, or no size), let it close its
 	// pipes, and finish reading stderr before Wait: os/exec requires all reads from the
 	// pipes to be done first, and the last lines hold ffmpeg's own error.
@@ -225,14 +265,44 @@ func (s *Source) setPID(pid int) {
 	s.mu.Unlock()
 }
 
-// readFrames publishes frames until the pipe ends; it always returns an error.
-func (s *Source) readFrames(stdout io.Reader, tail *stderrTail) error {
+// watch kills ffmpeg (with kill) when no frame comes on got within Start of starting, or
+// within Stall of the previous one, and returns why; it returns nil once done is closed.
+func (s *Source) watch(got, done <-chan struct{}, kill func()) error {
+	limit, first := s.cfg.Start, true
+	t := time.NewTimer(limit)
+	defer t.Stop()
+	for {
+		select {
+		case <-done:
+			return nil
+		case <-got:
+			limit, first = s.cfg.Stall, false
+			t.Reset(limit)
+		case <-t.C:
+			err := fmt.Errorf("ffmpeg stalled: no frame for %s", limit)
+			if first {
+				err = fmt.Errorf("ffmpeg stalled: no first frame %s after it started", limit)
+			}
+			s.log.Warn(err.Error() + ", killing it")
+			kill()
+			return err
+		}
+	}
+}
+
+// readFrames publishes frames until the pipe ends, signalling each one on got (for the
+// watchdog); it always returns an error.
+func (s *Source) readFrames(stdout io.Reader, tail *stderrTail, got chan<- struct{}) error {
 	frameSize := s.cfg.Size * s.cfg.Size * 3
 	withoutSize := 0
 	for {
 		buf := make([]byte, frameSize)
 		if _, err := io.ReadFull(stdout, buf); err != nil {
 			return fmt.Errorf("read frame: %w", err)
+		}
+		select { // ffmpeg is alive; the watchdog needs one signal, not every frame
+		case got <- struct{}{}:
+		default:
 		}
 		w, h := tail.wh()
 		if w == 0 {

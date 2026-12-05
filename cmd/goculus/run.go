@@ -25,7 +25,8 @@ import (
 	"github.com/eduardpaul/goculus/internal/scene"
 )
 
-// staleAfter: a camera without frames this long is reported as not detecting.
+// staleAfter: a camera without frames this long is reported as not detecting, and its
+// tracks end (pipeline.Config.NoFrames), so the two say the same thing at the same time.
 const staleAfter = 10 * time.Second
 
 func runCmd(ctx context.Context, args []string, stderr io.Writer) error {
@@ -90,13 +91,17 @@ func runCmd(ctx context.Context, args []string, stderr io.Writer) error {
 		FPS:       fps,
 		Keyframes: cfg.Detector.Decode == "keyframes",
 		FFmpeg:    *ffmpeg,
+		Stall:     cfg.Detector.Stall,
+		NoFrames:  staleAfter,
 		Track:     tc,
 		Keep:      keep,
 		MinScore:  tc.Low,
 		OnStatus:  st.detector,
 		Logger:    lg,
 	}, func(r pipeline.Result) {
-		st.frame(r.Cam, r.Frame.Time)
+		if r.Frame != nil { // nil: an empty update of a camera without frames
+			st.frame(r.Cam, r.Frame.Time)
+		}
 		if r.Scene == nil {
 			return
 		}

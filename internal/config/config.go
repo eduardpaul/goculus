@@ -80,6 +80,9 @@ type Detector struct {
 	Decode string   `yaml:"decode"` // all | keyframes
 	Batch  int      `yaml:"batch"`
 	Labels []string `yaml:"labels"`
+	// Stall restarts a camera's ffmpeg after this long without a frame (source.Config.Stall;
+	// 0 = its default, 20 s).
+	Stall time.Duration `yaml:"stall"`
 }
 
 // Track overrides the tracker's defaults (track.DefaultConfig).
@@ -271,6 +274,9 @@ func Parse(b []byte) (*File, error) {
 	}
 	if f.Detector.Decode != "" && f.Detector.Decode != "all" && f.Detector.Decode != "keyframes" {
 		errs = append(errs, fmt.Errorf("detector: decode %q, want all or keyframes", f.Detector.Decode))
+	}
+	if f.Detector.Stall < 0 {
+		errs = append(errs, errors.New("detector: stall must be ≥ 0"))
 	}
 	if f.Track.Gate != nil && *f.Track.Gate < 0 {
 		errs = append(errs, errors.New("track: gate must be ≥ 0"))

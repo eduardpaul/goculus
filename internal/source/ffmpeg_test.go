@@ -182,3 +182,102 @@ func TestSnapshot(t *testing.T) {
 		t.Fatalf("failing ffmpeg: %v", err)
 	}
 }
+
+// stallingFFmpeg writes a script that behaves like an ffmpeg stuck on a silent stream: the
+// stream line (well before the first frame, as ffmpeg does: a frame read before the size
+// is known is dropped), frames frames, then nothing, without exiting. Each start appends
+// a line to the file starts. exec makes sleep ffmpeg's own process, so killing it closes
+// the pipes (a child left holding stdout would keep runOnce waiting).
+func stallingFFmpeg(t *testing.T, size, frames int, starts string) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "ffmpeg")
+	script := fmt.Sprintf(`#!/bin/sh
+echo start >> '%s'
+echo '  Stream #0:0: Video: h264 (Main), yuv420p, 1280x720, 20 fps' >&2
+sleep 0.2
+i=0
+while [ $i -lt %d ]; do head -c %d /dev/zero; i=$((i+1)); done
+exec sleep 30
+`, starts, frames, size*size*3)
+	if err := os.WriteFile(p, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func TestRunOnceKillsStalledFFmpeg(t *testing.T) {
+	// Not parallel: it writes an executable script, and a parallel test forking while it
+	// is open for writing makes running it fail with "text file busy" (ETXTBSY).
+	const size = 8
+	tests := []struct {
+		name   string
+		frames int
+		want   string
+	}{
+		{"after frames", 3, "no frame for 200ms"},
+		{"before the first frame", 0, "no first frame 600ms after it started"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			bin := stallingFFmpeg(t, size, tt.frames, filepath.Join(t.TempDir(), "starts"))
+			s := New(Config{Name: "test", URL: "/dev/null", Size: size, FFmpeg: bin,
+				Stall: 200 * time.Millisecond, Start: 600 * time.Millisecond})
+			t0 := time.Now()
+			err := s.runOnce(context.Background())
+			if took := time.Since(t0); took > 5*time.Second {
+				t.Fatalf("runOnce took %s: the watchdog didn't kill ffmpeg", took)
+			}
+			if err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("err = %v, want %q", err, tt.want)
+			}
+			var seq uint64
+			if f := s.Latest(0); f != nil {
+				seq = f.Seq
+			}
+			if seq != uint64(tt.frames) {
+				t.Fatalf("read %d frames, want %d", seq, tt.frames)
+			}
+		})
+	}
+}
+
+func TestRunRestartsStalledFFmpegWithBackoff(t *testing.T) {
+	// Not parallel: it writes an executable script, and a parallel test forking while it
+	// is open for writing makes running it fail with "text file busy" (ETXTBSY).
+	starts := filepath.Join(t.TempDir(), "starts")
+	bin := stallingFFmpeg(t, 8, 2, starts)
+	s := New(Config{Name: "test", URL: "/dev/null", Size: 8, FFmpeg: bin, Stall: 100 * time.Millisecond})
+	// Start 1 at 0 s, killed at ~0.3 s; start 2 after the 1 s backoff, killed at ~1.6 s;
+	// start 3 only after 2 s more. Without the watchdog there is one start; without
+	// backoff, dozens.
+	ctx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
+	defer cancel()
+	s.Run(ctx)
+	b, _ := os.ReadFile(starts)
+	if n := strings.Count(string(b), "start"); n != 2 {
+		t.Fatalf("ffmpeg started %d times, want 2", n)
+	}
+	if f := s.Latest(0); f == nil || f.Seq != 4 {
+		t.Fatalf("latest %+v, want frame 4 (2 per run)", f)
+	}
+}
+
+func TestStallDefaults(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		cfg          Config
+		stall, start time.Duration
+	}{
+		{Config{}, 20 * time.Second, 40 * time.Second},
+		{Config{Keyframes: true}, 20 * time.Second, 40 * time.Second},
+		{Config{FPS: 0.1}, 50 * time.Second, 70 * time.Second}, // 5 frame intervals
+		{Config{Stall: time.Minute}, time.Minute, 80 * time.Second},
+		{Config{Stall: 5 * time.Second, Start: 9 * time.Second}, 5 * time.Second, 9 * time.Second},
+	}
+	for _, tt := range tests {
+		s := New(tt.cfg)
+		if s.cfg.Stall != tt.stall || s.cfg.Start != tt.start {
+			t.Errorf("%+v: stall %s start %s, want %s %s", tt.cfg, s.cfg.Stall, s.cfg.Start, tt.stall, tt.start)
+		}
+	}
+}

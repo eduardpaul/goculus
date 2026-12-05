@@ -233,6 +233,17 @@ pipe:
   small substreams (640×360/480). `decode: keyframes` decodes only I-frames
   (`-skip_frame nokey`): with the camera's I-frame interval at 0.5–1 s that's 1–2 fps
   for about a quarter of the CPU.
+- **Stall watchdog.** ffmpeg is restarted (with the same backoff as when it exits) when
+  it sends no frame for `detector.stall` (20 s; its first frame may take 20 s more:
+  connecting, probing, waiting for an I-frame). ffmpeg can stay connected to go2rtc and
+  wait forever: when a camera restarted, go2rtc had it back within a minute but the
+  ffmpeg reading its restream got nothing for 16 minutes, and its `-timeout` never fired.
+- **Blind cameras.** A camera without frames for 10 s is reported not detecting, and gets
+  empty updates (at its fps) until frames come back: its tracks end at once, its zones
+  empty, and held point levels and guard alerts run out as for an empty view. These
+  events carry `reason: no_frames`. Otherwise a blind camera keeps its last objects and
+  states: a person standing in a zone when the stream stopped would stay there. A guard
+  alert on a blind camera clears too, so a safety alarm must watch the camera's status.
 
 ### Batching
 
@@ -618,7 +629,7 @@ One event model, fanned out to every transport (MQTT, WebSocket, logs):
 | `object.start` | a track is confirmed | id, label, score, x, y, (gx, gy) |
 | `object.stationary` | an object stopped (see Motion) | id, label, arrived, x, y |
 | `object.moving` | it moves again | id, label, speed |
-| `object.end` | a track ends | id, label, duration, zones visited, arrived |
+| `object.end` | a track ends | id, label, duration, zones visited, arrived, reason (`no_frames`: the camera stopped sending frames) |
 | `zone.enter` | an object enters a zone | zone, id, label, x, y |
 | `zone.leave` | it leaves | zone, id, label, dwell |
 | `zone.stationary` | an object stood still in the zone for `stationary` | zone, id, label, arrived, still_for |
@@ -626,8 +637,10 @@ One event model, fanned out to every transport (MQTT, WebSocket, logs):
 | `camera.status` | recording/detection state changes | recording, detecting, detail |
 
 Every event has `cam`, `type`, `ts` (the frame time, usable in `/api/clip`) and
-`occluded` when the position is estimated. People's events carry `continues`, `child`,
-`class`, `posture` and `height` when known.
+`occluded` when the position is estimated. Events of a camera that stopped sending
+frames (see Frames, Blind cameras) have `reason: no_frames` and the time they were
+decided. People's events carry `continues`, `child`, `class`, `posture` and `height`
+when known.
 
 State, always current:
 
@@ -655,7 +668,7 @@ per-frame streams.
 | `goculus/<cam>/zones/<zone>` | yes | occupancy |
 | `goculus/<cam>/points/<point>` | yes | `{level, eta, id}`, on change |
 | `goculus/<cam>/guards/<zone>` | yes | `{zone, level, id, distance, eta, child, lost}`, on change |
-| `goculus/<cam>/status` | yes | `{detecting, detail}`: detecting is false while the detector is down or no frames came for 10 s (recording to come) |
+| `goculus/<cam>/status` | yes | `{detecting, detail}`: detecting is false while the detector is down or no frames came for 10 s, when the camera's objects end too (see Frames); recording to come |
 
 ### HTTP and WebSocket
 
@@ -693,6 +706,7 @@ detector:
   pose: /models/yolov8s_pose_h8.hef   # optional: keypoints for people
   fps: 5
   decode: all            # or keyframes
+  stall: 20s             # restart a camera's ffmpeg after this long without a frame
   labels: [person, cat, dog]
 
 track:

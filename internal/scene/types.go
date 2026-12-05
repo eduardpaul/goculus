@@ -26,6 +26,11 @@ const (
 	EventZoneApproach     EventType = "zone.approach" // a guarded zone's alert level for a person changed
 )
 
+// ReasonNoFrames marks the events (object.end, zone.leave, …) of a camera that stopped
+// sending frames: its objects ended because nobody can see them any more, not because
+// they left (see pipeline.Config.NoFrames).
+const ReasonNoFrames = "no_frames"
+
 // MotionState is whether an object moves.
 type MotionState string
 
@@ -56,6 +61,8 @@ type Event struct {
 	StillFor float64     `json:"still_for,omitempty"` // zone.stationary: seconds still inside
 	Duration float64     `json:"duration,omitempty"`  // object.end: seconds tracked
 	Zones    []string    `json:"zones,omitempty"`     // object.end: zones visited
+	// Reason is set on the events of an update without a frame: ReasonNoFrames.
+	Reason string `json:"reason,omitempty"`
 
 	// zone.approach
 	Level       string   `json:"level,omitempty"`    // none, notice, warning, critical
@@ -246,6 +253,9 @@ func (e Event) String() string {
 	}
 	if e.Continues > 0 {
 		fmt.Fprintf(&b, " continues #%d", e.Continues)
+	}
+	if e.Reason != "" {
+		fmt.Fprintf(&b, " (%s)", e.Reason)
 	}
 	if e.Class != "" || e.Child != nil {
 		fmt.Fprintf(&b, " [%s", cmpOr(e.Class, "undecided"))

@@ -37,9 +37,16 @@ type Config struct {
 	FPS       float64
 	Keyframes bool
 	FFmpeg    string
-	Track     track.Config // Aspect is set per camera from its frames
-	Keep      map[int]bool // classes the detector reports (nil: all)
-	MinScore  float32      // detector threshold; the tracker's Low lets ByteTrack see weak detections
+	Track     track.Config  // Aspect is set per camera from its frames
+	Keep      map[int]bool  // classes the detector reports (nil: all)
+	MinScore  float32       // detector threshold; the tracker's Low lets ByteTrack see weak detections
+	Stall     time.Duration // restart a camera's ffmpeg after this long without a frame (source.Config.Stall)
+	// NoFrames: a camera that sent no frame for this long is updated with empty frames
+	// (at FPS, until frames come back): its tracks end and its scene empties, with
+	// scene.ReasonNoFrames on the events. Without it, a camera that goes blind keeps its
+	// last objects, zone occupancy and point levels for as long as it stays blind, and
+	// whoever reads them believes someone is still there. 0 = off.
+	NoFrames  time.Duration
 	OnStatus  func(Status) // detector status changes (optional)
 	Logger    *slog.Logger // (slog.Default())
 	newSource func(source.Config) frameSource
@@ -54,7 +61,7 @@ type Status struct {
 // Result is one processed frame.
 type Result struct {
 	Cam        string
-	Frame      *source.Frame
+	Frame      *source.Frame // nil for an empty update of a camera without frames (Config.NoFrames)
 	Letterbox  detect.Letterbox
 	Dets       []detect.Det // camera coordinates, those the scene keeps
 	Track      track.Result
@@ -75,6 +82,8 @@ type camState struct {
 	tracker *track.Tracker // created on the first frame: they need the camera's aspect
 	scene   *scene.Scene
 	lastSeq uint64
+	seen    time.Time // the last frame's time
+	updated time.Time // the last update's (a frame's, or an empty one's)
 }
 
 // Run runs until ctx ends (nil) or, without Retry, until the detector fails (its error).
@@ -104,7 +113,7 @@ func Run(ctx context.Context, cfg Config, sink func(Result)) error {
 	cams := make([]*camState, 0, len(cfg.Cameras))
 	for _, c := range cfg.Cameras {
 		src := newSource(source.Config{Name: c.Name, URL: c.URL, FPS: cfg.FPS, Size: in.Size,
-			Keyframes: cfg.Keyframes, FFmpeg: cfg.FFmpeg, Logger: lg})
+			Keyframes: cfg.Keyframes, FFmpeg: cfg.FFmpeg, Stall: cfg.Stall, Logger: lg})
 		cams = append(cams, &camState{cam: c, src: src})
 		wg.Go(func() { src.Run(ctx) })
 	}
@@ -168,8 +177,10 @@ func status(cfg Config, s Status) {
 }
 
 // step sends every camera's new frame to the detector, in batches, and handles results.
+// Cameras without frames for NoFrames get an empty update instead.
 func step(ctx context.Context, cfg Config, det detect.Detector, in detect.InputSpec, cams []*camState,
 	sink func(Result), lg *slog.Logger) error {
+	now := time.Now() // before Latest: a frame found later is never older than an empty update
 	var frames []*source.Frame
 	var owners []*camState
 	for _, c := range cams {
@@ -177,6 +188,8 @@ func step(ctx context.Context, cfg Config, det detect.Detector, in detect.InputS
 			c.lastSeq = f.Seq
 			frames = append(frames, f)
 			owners = append(owners, c)
+		} else if c.blind(cfg, now) {
+			sink(c.empty(now))
 		}
 	}
 	batch := max(in.Batch, 1)
@@ -230,5 +243,31 @@ func (c *camState) process(cfg Config, in detect.InputSpec, f *source.Frame, raw
 		out := c.scene.Update(f.Time, r.Track)
 		r.Scene = &out
 	}
+	c.seen, c.updated = f.Time, f.Time
+	return r
+}
+
+// blind tells whether the camera is due an empty update at now: it had frames (a tracker),
+// none came for NoFrames, and a frame interval passed since its last update.
+func (c *camState) blind(cfg Config, now time.Time) bool {
+	return cfg.NoFrames > 0 && c.tracker != nil && now.Sub(c.seen) >= cfg.NoFrames &&
+		now.Sub(c.updated) >= time.Duration(float64(time.Second)/cfg.FPS)
+}
+
+// empty updates the camera's tracker and scene with a frame without detections at now.
+// The tracks it had end at once (they were last seen NoFrames ago, longer than MaxLost
+// unless that is set higher), and later empty updates let held levels and guard alerts
+// run out as they would for an empty view.
+func (c *camState) empty(now time.Time) Result {
+	r := Result{Cam: c.cam.Name}
+	r.Track = c.tracker.Update(nil, now)
+	if c.scene != nil {
+		out := c.scene.Update(now, r.Track)
+		for i := range out.Events {
+			out.Events[i].Reason = scene.ReasonNoFrames
+		}
+		r.Scene = &out
+	}
+	c.updated = now
 	return r
 }
